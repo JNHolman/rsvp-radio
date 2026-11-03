@@ -25,7 +25,7 @@ const {
   readCa,
 } = require("./hue/hue-client");
 const { createReactiveLighting } = require("./hue/reactive-lighting");
-const { detectExternalHueEdit, updateAutomatedWrite } = require("./hue/ownership");
+const { createSettledHueObserver } = require("./hue/ownership");
 
 const cfg = loadConfig();
 const reactive = createReactiveLighting({ minIntervalMs: cfg.reactiveMinIntervalMs, range: cfg.reactiveRange });
@@ -145,8 +145,9 @@ async function applyScene(mode, durMs) {
 
 let lastAutomatedWrite = null;
 let appColorTakeover = false;
+const hueObserver = createSettledHueObserver();
 function recordAutomatedWrite(command) {
-  lastAutomatedWrite = updateAutomatedWrite(lastAutomatedWrite, command);
+  lastAutomatedWrite = hueObserver.recordWrite(command);
 }
 
 async function readPhysicalPower() {
@@ -158,23 +159,10 @@ async function readPhysicalPower() {
     return { ok: false, status: 502, error: "missing_hue_power_state" };
   }
   const isOn = typeof on === "boolean" ? on : actionOn;
-  // Hue app edits change the bridge target independently of RSVP writes.
-  // Honor that takeover until an explicit RSVP scene/Auto selection.
-  if (isOn && detectExternalHueEdit(r.body?.action, lastAutomatedWrite)) {
-    if (!appColorTakeover) {
-      // Diagnostic only: record which reported target differed, never log the
-      // Hue API key/bridge credentials or send another command to the bulb.
-      const action = r.body?.action || {};
-      const xyDelta = Array.isArray(action.xy) && Array.isArray(lastAutomatedWrite?.xy)
-        ? Math.hypot(action.xy[0] - lastAutomatedWrite.xy[0],
-          action.xy[1] - lastAutomatedWrite.xy[1]).toFixed(4) : "unknown";
-      const briDelta = Number.isFinite(action.bri) && Number.isFinite(lastAutomatedWrite?.bri)
-        ? action.bri - lastAutomatedWrite.bri : "unknown";
-      console.warn(`[hue] external takeover after fade: mode=${action.colormode || "unknown"} xyDelta=${xyDelta} briDelta=${briDelta}`);
-    }
-    appColorTakeover = true;
-  }
-  return { ok: true, on: isOn, appColorTakeover };
+  // Only physical power controls whether automation may write.
+  // Color and brightness differences are not ownership takeovers.
+  appColorTakeover = false;
+  return { ok: true, on: isOn, appColorTakeover: false };
 }
 
 async function applyAmbient(body) {
@@ -252,6 +240,7 @@ async function handler(req, res) {
     if (url.pathname === "/release") {
       appColorTakeover = false;
       lastAutomatedWrite = null;
+      hueObserver.clear();
       return json(res, 200, { ok: true, action: "release" });
     }
 

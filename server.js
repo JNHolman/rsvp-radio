@@ -2385,15 +2385,29 @@ async function _readHuePower() {
   const r = await fetchWithTimeout(`${cfg.LIGHTS_URL}/power`, 3000);
   if (!r.ok) return { ok: false, status: r.status };
   const state = await r.json();
-  if (!state.ok || typeof state.on !== "boolean") return { ok: false, status: 502 };
-  if (!state.on || state.appColorTakeover) {
-    if (!_externalHueHold) {
-      _externalHueHold = true;
-      _persistRuntimeState();
-      console.log("[lights] Hue app takes precedence; holding RSVP colors");
-    }
+  if (!state.ok || typeof state.on !== "boolean")
+    return { ok: false, status: 502 };
+
+  // Physical OFF is the only automatic lighting hold.
+  // External color changes never suspend the selected RSVP mode.
+  const shouldHold = !state.on;
+
+  // A power cycle invalidates the previous color command.
+  // Reapply the selected AUTO or club-room color when power returns.
+  if (shouldHold || _externalHueHold !== shouldHold) {
+    _ambientLast = null;
+    _manualLightsSynced = false;
   }
-  return { ok: true, ...state };
+
+  if (_externalHueHold !== shouldHold) {
+    _externalHueHold = shouldHold;
+    _persistRuntimeState();
+    console.log(shouldHold
+      ? "[lights] Bulb physically off; holding automation"
+      : "[lights] Bulb on; resuming selected RSVP mode");
+  }
+
+  return { ok: true, ...state, appColorTakeover: false };
 }
 
 async function _releaseHueHoldIfOn() {
