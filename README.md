@@ -1,181 +1,97 @@
 # RSVP Radio / TV
 
-## Music. Art. Technology. One experience.
+**ART. TECH. MUSIC.**
 
-RSVP is built around one belief: **music, art and technology should feel like one thing**.
+*An intelligent soundtrack for the house—curated by a DJ, run by a Raspberry Pi.*
 
-RSVP Radio / TV is a personal ambience system built to push that belief as far as possible. Music provides the soundtrack. RSVP TV turns the visual layer into moving art and programming. Philips Hue extends the visual language beyond the screen. Technology sits underneath all of it, coordinating the experience without demanding attention.
+DJing has never been just about choosing songs. It's knowing what a room needs, building energy, changing direction, and making those changes feel effortless. After more than twenty years behind the decks, I wanted to bring some of that thinking into my own living room.
 
-It is not a productivity tool and it is not pretending to solve a business workflow. It exists because the experience itself is worth building.
+So I built **RSVP Radio / TV**. It connects my Plex music and video library, Plexamp, a custom TV interface, and Philips Hue lighting into one automated experience. The room has a soundtrack, the screen has its own visual identity, and the system pays attention when the music isn't connecting.
 
-A Raspberry Pi quietly watches the clock, Plex, Plexamp, what is being played, what gets skipped, which visual program owns the screen, and what the Philips Hue lights are doing. It then orchestrates those systems as parts of one continuous experience.
+**I curate the taste. RSVP handles the flow.**
 
-The goal is that nobody notices the machinery first.
+![RSVP Radio / TV illustrated experience map](assets/rsvp-radio-experience-map.webp)
 
-They notice the music, the art and the atmosphere—and only later realize how much technology was underneath it.
+*An illustrated map of the experience: music, visual art, playlist intelligence, and lighting coordinated by one Raspberry Pi.*
 
----
+## Walk into the room
 
-## What it feels like
+The TV is the first thing you notice. Moving day or night artwork fills the background. The song title and album cover sit over it, with playback progress, an **Up Next** queue, the time, and the weather. It's a custom-designed music display, not a streaming app left open on the television.
 
-At 9:50 AM, LOFI does not suddenly disappear because LOUNGE begins at 10:00 AM.
+The art changes with the actual sun, using local sunrise and civil dusk rather than arbitrary day/night hours. Even the transition has been designed: a soft, ten-second reveal moves between the visual worlds, while subtle water movement keeps the image alive.
 
-The handoff starts early. The outgoing programming still carries most of the weight, but the next block begins appearing. Across twenty minutes the balance moves through **80/20 → 60/40 → 40/60 → 20/80**. Songs finish naturally. Videos finish naturally. Hue continues its subtle background-matched ambience independently of the genre boundaries.
+Nearby, a Hue light drifts through colors pulled from the same visual world. It doesn't constantly flash or jump from red to blue on every kick drum. Most of the time, it just feels like the room has its own lighting designer.
 
-At 10:10 AM, LOUNGE has completely taken over.
 
-There is no obvious switch.
+## One evening, all working together
 
-That same idea repeats throughout the day:
+It's 4:50 PM. LOUNGE is still playing, but RSVP has started easing RAP into the next selections. Nothing is cut short. By 5:10, the handoff is complete.
 
-| Time | Programming world |
-|---|---|
-| 4:00 AM – 10:00 AM | **LOFI** |
-| 10:00 AM – 5:00 PM | **LOUNGE** |
-| 5:00 PM – 11:00 PM | **RAP** |
-| 11:00 PM – 4:00 AM | **R&B** |
+Later, the sun goes down. The TV artwork changes with the actual light outside, and Hue slowly settles into the deeper nighttime palette. The music schedule and the visual clock are doing different jobs, but the room still feels coordinated.
 
-Even the overnight R&B → LOFI handoff follows the same rules.
+Now it's RAP time and I skip two songs in the same lane. If the steering rules allow it, RSVP tries another RAP playlist from the ones I've already picked. Claude can help choose the lane, or the built-in fallback can handle it. When I switch to a music video, TV takes playback ownership; when it's finished, Radio gets it back.
 
----
+I'm not running four apps to make that happen. That's the trick.
 
-## Radio and TV are one system
+## Four moods. One continuous soundtrack.
 
-RSVP Radio and RSVP TV are not separate applications competing with each other. They are two outputs of the same programming clock.
+RSVP programs the day around four musical worlds:
 
-**Radio** steers Plexamp through curated music playlists and sibling lanes. **TV** is the **Visual Machine**: a curated screen layer built from Plex video playlists. When TV owns playback, Radio stops issuing stale music commands underneath it. When TV ends, audio ownership returns cleanly.
+| Time | Programming |
+| --- | --- |
+| **4 AM – 10 AM** | **LOFI** — ease into the day |
+| **10 AM – 5 PM** | **LOUNGE** — daytime, cooking, company, conversation |
+| **5 PM – 11 PM** | **RAP** — turn the energy up |
+| **11 PM – 4 AM** | **R&B** — bring it back down |
 
-During a scheduled blend, the next song or video source is chosen using the current old/new weighting. The decision happens only at a natural media boundary, so RSVP never chops a song or clip in half just because the clock changed.
+But 5:00 PM isn't a hard cut from LOUNGE to RAP. RSVP starts mixing the *probability of what plays next* ten minutes before a boundary, then gradually hands control to the incoming playlist over a **20-minute window**. A song or video already playing gets to finish.
 
-TV also remembers where it was in each playlist. If a blend moves from one genre to another and later comes back, it does not keep restarting at clip one.
+The result is closer to a DJ programming an evening than an alarm clock changing playlists.
 
----
+## The system has a memory
 
-## The lights are part of the programming
+The intelligence starts with what actually happens in the room. RSVP records early skips, partial listens, and strong plays, giving each song a reputation over time. Fast skips count against a track; a good play can improve its standing. Repeatedly rejected tracks can lose rotation priority, and that reputation can be reflected in Plex star ratings. Tracks that reach the permanent-exile threshold stay exiled.
 
-The single Hue globe follows the **same sunrise / civil-dusk clock as the approved TV backgrounds**, not the four music genre boundaries. Daylight uses saturated honey gold, copper, coral, and rose; night uses deep violet, plum, magenta, indigo, and a retained salmon accent. No pale almost-white swatches are in the permanent palettes. Colors drift continuously over many minutes, with a hard limit on the change each scheduler tick can command.
+Playlist steering is a separate decision. When the skip and timing rules trigger a lane change, RSVP has two ways to choose among the playlists I've approved:
 
-A local audio analyzer listens to the Pi's **playback monitor**—not a microphone—and provides only tiny, rate-limited brightness lifts (up to eight Hue steps during ambient mode). Color is never driven directly by bass hits. If the analyzer disappears, the light returns to its ambient baseline.
+- **With optional Claude AI:** it picks one of the allowed sibling lanes.
+- **Without AI:** a deterministic fallback makes the choice.
 
-Manual Hue scenes still work and hold until the next scheduled handoff; disabling automation or turning the light off is respected. Returning to ambience uses a particularly gentle fade rather than a snap.
+No model gets to invent playlists or redefine the music I want in the house. **I set the boundaries; RSVP reacts inside them.** That mix of behavioral feedback, automation, and narrowly scoped AI is what gives the system a memory without handing it the DJ booth.
 
----
+## Radio, TV, and lighting know who's in charge
 
-## The system develops a memory
+**Radio** controls the music through Plexamp. **TV** can take over for curated video programming. Both follow the same scheduling system, but they don't compete for playback: when TV owns the screen and media, Radio stands down. When TV finishes, control goes back to Radio. TV playlists also remember their positions rather than starting over each time.
 
-RSVP pays attention to what keeps working and what keeps getting rejected.
+**Lighting** has its own gentle rhythm. The Hue globe follows the day/night artwork with slow color changes and fades. A local audio analyzer reads the Pi's actual playback signal—not a microphone—and can add restrained brightness movement when the music hits. Color selection stays under RSVP's control.
 
-Early skips create negative reputation. Strong completions can redeem it. Repeated failures affect rotation, and the resulting reputation can be synchronized back into Plex ratings. The system does not only follow a schedule; over time, the material inside that schedule can become more selective.
+And when I want a different atmosphere, I can choose a manual Hue scene without changing the music or TV artwork.
 
-Curated sibling playlists create another layer. If repeated skips suggest that the current lane is missing, RSVP can move laterally to another lane without abandoning the programming world entirely. An optional AI picker can choose among allowed sibling lanes, but it is constrained to the playlists already curated for that mode—the model does not get to invent the taste profile.
+## Automation without babysitting
 
-The result is not an autonomous DJ trying to be clever. It is a programmed ambience system that can gradually become better at choosing what stays in rotation.
+RSVP keeps track of the schedule, playlist transitions, playback ownership, lighting, skip history, and saved session state. The Raspberry Pi runs the decision-making; the television displays the result.
 
----
+A local control panel, reachable from a phone or Mac, lets me pause automation, choose a mode, control TV playback, manage the light, inspect what's happening, and return to the regular schedule. A manual choice takes priority; the automation doesn't immediately snatch control back.
 
-## It still lets a person take over
+It also handles the less glamorous details that make the experience reliable: saving state safely, recovering playback ownership after restarts, retrying failed Hue changes, and keeping critical failures visible rather than silently pretending everything worked.
 
-Automation is supposed to disappear when it is useful and get out of the way when it is not.
+## What's running underneath
 
-The admin panel lives at `http://<Pi-IP>:3000/admin` (or `http://127.0.0.1:3000/admin` on the Pi itself). It is intentionally reachable from the local network so the system can be controlled from a phone or Mac; the raw Hue adapter remains loopback-only.
+| Piece | Its job |
+| --- | --- |
+| **Raspberry Pi + Node.js** | The central clock, orchestration, controls, and state |
+| **Plex + Plexamp** | Curated media catalog and music playback |
+| **RSVP TV + Chromium** | Custom visual interface and video programming |
+| **Intelligence modules** | Skip history, song reputation, session tracking, and playlist steering |
+| **Claude (optional)** | Picks between allowed sibling playlist lanes when steering is triggered |
+| **Philips Hue + audio analyzer** | Day/night ambience, manual scenes, and subtle audio-reactive brightness |
 
-The admin surface can:
+For the implementation details, see the [Pi deployment guide](docs/PI_DEPLOYMENT.md) and [Hue service contract](LIGHTS_SERVICE_CONTRACT.md).
 
-- stop or resume automation;
-- force a programming mode;
-- return immediately to the current schedule;
-- start, pause, skip, go back, or stop RSVP TV;
-- control Hue power;
-- inspect the current media owner, media state, mode source, reputation and playlist alignment;
-- synchronize learned reputation back to Plex.
+## Why I built it
 
-A manual decision wins immediately. Scheduled automation is allowed to reclaim control only at the next legitimate future handoff, not a boundary that already began before the manual stop.
+I've spent more than twenty years learning how small decisions—what to play, when to change direction, and when to leave a great moment alone—can shape an entire night. RSVP lets me put some of that instinct into my own home.
 
----
+I still pick the records. I still decide what belongs on the screen and how the room should feel. The Pi takes care of the moving parts.
 
-## What is actually running
-
-```text
-                         ┌──────────────────────────┐
-                         │      RSVP CLOCK          │
-                         │ LOFI / LOUNGE / RAP / R&B │
-                         └────────────┬─────────────┘
-                                      │
-                         20-minute weighted handoff
-                                      │
-                 ┌────────────────────┼────────────────────┐
-                 │                    │                    │
-                 ▼                    ▼                    ▼
-         ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
-         │    RADIO     │     │   RSVP TV    │     │     HUE      │
-         │   Plexamp    │     │Visual Machine│     │ scene fades  │
-         │ playlists    │     │ clip lanes   │     │ + brightness │
-         └──────┬───────┘     └──────┬───────┘     └──────┬───────┘
-                │                    │                    │
-                └──────────────┬─────┴────────────────────┘
-                               ▼
-                    ┌────────────────────┐
-                    │ RSVP ORCHESTRATOR  │
-                    │ ownership / state  │
-                    │ memory / recovery  │
-                    └─────────┬──────────┘
-                              │
-                   ┌──────────┴──────────┐
-                   ▼                     ▼
-          reputation + steering    kiosk + admin UI
-```
-
-The core runtime is a Node/Express service on the Pi. Plex is the media catalog, Plexamp is the audio player, RSVP TV serves local Plex video media to the kiosk, a local audio analyzer listens to the active PipeWire/PulseAudio playback monitor, and a loopback-only Hue adapter translates RSVP scene/brightness intent into authenticated HTTPS calls to the Philips Hue Bridge.
-
-The analyzer does not control Hue directly. It only reports bass and energy to RSVP over loopback. RSVP owns the reactive-lighting relay, which means closing or reloading the kiosk does not stop music-reactive lighting.
-
-The browser is deliberately not a second scheduler. It renders state, plays the selected media and sends controls/telemetry. The server remains the authority for automation so two clocks cannot fight each other.
-
----
-
-## Built to survive the boring failures too
-
-The parts nobody sees matter because the whole illusion breaks if they do.
-
-- Runtime/session/reputation state is written atomically so a sudden Pi power loss does not leave half-written JSON behind.
-- Radio/TV ownership and Plexamp pause responsibility survive service restarts.
-- Failed Hue commands remain unsynchronized so the scheduler retries instead of pretending a lighting change succeeded.
-- Hue credentials and bridge-generated resource IDs stay in local environment configuration, not source control.
-- Hue TLS verifies the bridge identity rather than disabling certificate checks.
-- System `systemd` services manage RSVP and Hue; a user-level service owns audio analysis inside the Pi audio session.
-- The kiosk waits until RSVP reports its core runtime healthy before launching Chromium after boot; Hue/analyzer degradation remains visible through `/health` and the Pi verifier without blocking the screen.
-- Missing critical configuration is surfaced instead of failing silently.
-- Overnight schedule wraparound is covered by regression tests.
-
----
-
-## Project layout
-
-```text
-server.js                  orchestration, Plex state, Radio/TV ownership
-shared/timeblocks.js       one schedule + one 20-minute blend policy
-intelligence/              reputation, session, steering and transition policies
-hue-adapter.js             loopback Philips Hue hardware boundary
-hue/                       Hue configuration, TLS and payload logic
-analyzer/                  playback-monitor bass/energy analysis
-public/                     fullscreen now-playing UI + control console
-deploy/                     systemd and kiosk autostart definitions
-scripts/                    install, preflight, reset and Pi verification tools
-test/                       unit + integration regression coverage
-```
-
-Deployment details live in [`docs/PI_DEPLOYMENT.md`](docs/PI_DEPLOYMENT.md). The Hue boundary is documented in [`LIGHTS_SERVICE_CONTRACT.md`](LIGHTS_SERVICE_CONTRACT.md).
-
----
-
-## Why this exists
-
-Because RSVP believes **music, art and technology should feel inseparable**. This project is the most complete technical expression of that idea so far.
-
-A song ends and the next era begins a little more often. A video finishes and the next visual world has quietly gained weight. The lights have been moving toward a different color for minutes. The system remembers what keeps getting rejected. A person can interrupt any of it and the automation knows how to find its way back later.
-
-Most of that should be invisible.
-
-That is the point.
-
-**Music moves. Visuals evolve. Light follows the art. Technology disappears into the experience.**
+**The best part? I can put the headphones down, have people over, and just enjoy the room.**
