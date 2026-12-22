@@ -158,3 +158,27 @@ test("last failed video waits for kiosk release before Radio recovers", async ()
     await new Promise(resolve => receiver.close(resolve));
   }
 });
+
+test("Stop cancels a pending Radio return even if the kiosk replies later", async () => {
+  const {server:receiver,state} = fakeReceiver();
+  await new Promise(resolve => receiver.listen(0,"127.0.0.1",resolve));
+  const base = "http://127.0.0.1:" + receiver.address().port;
+  let rsvp;
+  try {
+    rsvp = await startServer({ PUBLIC_DIR:makePublicDir({withAssets:true}), PLEX_BASE:base, PLEXAMP_BASE:base,
+      PLEXAMP_CLIENT_IDENTIFIER:"pi", POLL_MS:"200" });
+    await post(rsvp.baseUrl,"/admin/video/play/41");
+    const {body} = await post(rsvp.baseUrl,"/admin/video/radio");
+    assert.ok(body.handoffId);
+    await post(rsvp.baseUrl,"/admin/video/stop");
+    const stale = await post(rsvp.baseUrl,"/api/radio-ready",{handoffId:body.handoffId});
+    assert.equal(stale.body.ignored,true);
+    const snapshot = await getState(rsvp.baseUrl);
+    assert.equal(snapshot.radioReturn,null);
+    assert.equal(snapshot.plexamp.pausedByRsvpVideo,false);
+    assert.equal(state.play,0);
+  } finally {
+    if (rsvp) await rsvp.stop();
+    await new Promise(resolve => receiver.close(resolve));
+  }
+});

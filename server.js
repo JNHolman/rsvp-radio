@@ -939,7 +939,7 @@ async function _plexampPauseDirect({ preserveExistingPause = false } = {}) {
 // A successful HTTP response is not proof of audible playback. Prefer
 // resuming the current track, and preserve the existing verified skipNext
 // workaround as a one-shot fallback only when direct playback stays stalled.
-async function _resumePlexampConfirmed({ fallbackIssued = false, markFallback = () => {} } = {}) {
+async function _resumePlexampConfirmed({ fallbackIssued = false, markFallback = () => {}, active = () => true } = {}) {
   if (!PLEXAMP_PI_ID) return { ok: false, reason: "missing_plexamp_client" };
   const mk = (command) => `${PLEXAMP_BASE}/player/playback/${command}?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}&X-Plex-Target-Client-Identifier=${encodeURIComponent(PLEXAMP_PI_ID)}&X-Plex-Client-Identifier=rsvp-radio&commandID=${Date.now()}`;
   const waitPlaying = async () => {
@@ -957,17 +957,19 @@ async function _resumePlexampConfirmed({ fallbackIssued = false, markFallback = 
     let state = await _plexampStateDirect();
     if (state === "playing") return { ok: true };
     if (state === "unknown") return { ok: false, reason: "plexamp_state_unavailable" };
+    if (!active()) return { ok:false, reason:"cancelled" };
     const play = await fetchWithTimeout(mk("play"), 3000);
     if (!play.ok) return { ok: false, reason: `plexamp_play_http_${play.status}` };
     state = await waitPlaying();
     if (state === "playing") return { ok: true };
     if (state === "unknown") return { ok: false, reason: "plexamp_state_unavailable" };
-    if (!fallbackIssued) {
+    if (!fallbackIssued && active()) {
       // Record intent before dispatch: an ambiguous timeout must not cause
       // repeated skips on subsequent polls or after a restart.
       markFallback();
       const skip = await fetchWithTimeout(mk("skipNext"), 3000);
       if (!skip.ok) return { ok: false, reason: `plexamp_skip_http_${skip.status}` };
+      if (!active()) return { ok:false, reason:"cancelled" };
       await fetchWithTimeout(mk("play"), 3000);
       if (await waitPlaying() === "playing") return { ok: true };
     }
@@ -1013,6 +1015,7 @@ async function _completeRadioReturn() {
   if (!request || !request.kioskConfirmed || Date.now() - _radioReturnLastAttempt < 2000) return;
   _radioReturnLastAttempt = Date.now();
   const result = await _resumePlexampConfirmed({
+    active: () => _radioReturn === request,
     fallbackIssued: request.fallbackIssued,
     markFallback: () => { request.fallbackIssued = true; _persistRuntimeState(); },
   });
@@ -1456,7 +1459,7 @@ function _plexampFallbackState({ bass, energy, meta, tl }) {
     modeCurrent = _manualMode.mode; modeSource = "manual"; manualExpiresAt = _manualMode.expiresAt;
   }
   const plexArt = buildPlexArtUrl(meta.thumb);
-  const desired = playlistCtl.playlistKeyForMode(modeCurrent, cfg);
+  const desired = trackDJ ? "" : playlistCtl.playlistKeyForMode(modeCurrent, cfg);
   return {
     appState: deriveAppState("playing", false),
     media: {
@@ -1549,7 +1552,7 @@ function _idleState({ bass, energy, error }) {
     modeSource      = "manual";
     manualExpiresAt = _manualMode.expiresAt;
   }
-  const desired = playlistCtl.playlistKeyForMode(modeCurrent, cfg);
+  const desired = trackDJ ? "" : playlistCtl.playlistKeyForMode(modeCurrent, cfg);
   return {
     appState:     "IDLE",
     owner:        _roomOwner,
@@ -1880,7 +1883,7 @@ async function pollSessions() {
       }
     }
 
-    if (_videoTransitionInFlight || _videoMode.active || _radioReturn) return;
+    if (_videoTransitionInFlight || _videoMode.active || _radioReturn || pollGeneration !== _videoHandoffToken) return;
     _currentVideoPath = t.isVideo ? (t.localFilePath || "") : "";
 
     // Plex video sessions are intentionally ignored by parseSessions().
@@ -2402,6 +2405,13 @@ app.post("/api/radio-ready", (req, res) => {
 });
 
 app.post("/admin/video/stop", async (_req, res) => {
+  if (_radioReturn) {
+    _radioReturn = null;
+    _roomOwner = "tv";
+    _bumpVideoHandoffToken();
+    _setPlexampPausedByRsvp(false);
+    lastState = _idleState({ ...featuresNow(), error: "" });
+  }
   await exitVideoMode("admin-stop");
   try { await pollSessions(); } catch (_) {}
   res.json({ ok: true });
@@ -2815,7 +2825,7 @@ app.post("/video-failed", async (req, res) => {
       return res.json({ ok: true, ratingKey, removed: true, tvContinues: true });
     }
     if (recovered.ok && recovered.empty) {
-      console.warn(`[video-mode] final playable clip failed (${ratingKey}); returning playback to Radio`);
+      console.warn(`[video-mode] final playable clip failed (${ratingKey})`);
       if (_plexampPausedByRsvp) {
         _requestRadioReturn();
       } else {

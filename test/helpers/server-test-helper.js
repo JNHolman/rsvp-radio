@@ -91,6 +91,7 @@ async function startServer(envOverrides = {}) {
     MEDIA_DIR:                     envOverrides.MEDIA_DIR                     || "",
     // Never let a test /api/exit or playback action reach real Plexamp :32500.
     PLEXAMP_BASE:                  envOverrides.PLEXAMP_BASE                  || "http://127.0.0.1:1",
+    RSVP_TRACK_DJ: envOverrides.RSVP_TRACK_DJ || "0",
     RSVP_INTEGRATION_TEST: "1",
   };
 
