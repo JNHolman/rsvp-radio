@@ -91,3 +91,19 @@ test("pending acknowledged or unacknowledged Radio return survives a restart wit
   assert.deepEqual(value.radioReturn, { id: "123456", kioskConfirmed: true, fallbackIssued: true, error: "plexamp_playback_unconfirmed" });
   assert.equal(normalize({ radioReturn: { id: "bad" } }).radioReturn, null);
 });
+
+test("steering evidence survives runtime reload without restoring session-only flags", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rsvp-lane-evidence-"));
+  try {
+    const store = createStore(path.join(dir, "runtime.json"));
+    assert.equal(store.save({ steeringEvidence: { "42": {
+      plays: 5, skips: 3, successfulRuns: 2, failedThisSession: true, cleanStreak: 2,
+    } } }), true);
+    assert.deepEqual(createStore(store.path).load().steeringEvidence, {
+      "42": { plays: 5, skips: 3, successfulRuns: 2 },
+    });
+    assert.deepEqual(normalize({}).steeringEvidence, {});
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

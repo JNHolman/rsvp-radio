@@ -3,6 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const { writeJsonAtomic } = require("./atomic-json");
+const { normalizeLaneEvidence } = require("./lane-steering");
 
 const DEFAULT_PATH = process.env.RUNTIME_STATE_PATH || path.join(__dirname, "..", "data", "runtime-state.json");
 const MODES = new Set(["lofi", "lounge", "rap", "rnb"]);
@@ -21,6 +22,7 @@ const DEFAULT_STATE = Object.freeze({
   radioReturn: null,
   resumeFallbackIssued: false,
   videoResumeIndex: {},
+  steeringEvidence: {},
 });
 
 function normalizeMode(value) {
@@ -107,6 +109,7 @@ function normalize(raw) {
     radioReturn,
     resumeFallbackIssued: !!src.plexampPausedByRsvp && !!src.resumeFallbackIssued,
     videoResumeIndex: resume,
+    steeringEvidence: normalizeLaneEvidence(src.steeringEvidence),
   };
 }
 

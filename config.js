@@ -2,6 +2,9 @@
 
 const fs = require("fs");
 const path = require("path");
+const { resolvePickerModel } = require("./intelligence/lane-steering");
+const requestedModel = String(process.env.ANTHROPIC_MODEL || "").trim();
+const effectiveModel = resolvePickerModel(requestedModel);
 
 const LOCAL_PUBLIC_DIR = path.join(__dirname, "public");
 const BG_DAY = "/assets/bg/rsvp_day_720_optimized.mp4";
@@ -82,14 +85,19 @@ const cfg = {
   LANE_NAME_RNB:  process.env.LANE_NAME_RNB  || "",
 
   // Anthropic API key for the optional DJ-ear lane picker. Unset = fully
-  // deterministic round-robin through the declared lanes.
+  // deterministic preference-based selection among the declared lanes.
   ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY || "",
-  ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL || "claude-sonnet-4-5",
+  ANTHROPIC_MODEL: effectiveModel,
+  ANTHROPIC_MODEL_MIGRATED: !!requestedModel && requestedModel !== effectiveModel,
   ANTHROPIC_TIMEOUT_MS: Number(process.env.ANTHROPIC_TIMEOUT_MS) || 3000,
 };
 
 if (!cfg.PLEX_TOKEN) {
   console.warn("[config] WARNING: PLEX_TOKEN is not set.");
+}
+
+if (cfg.ANTHROPIC_MODEL_MIGRATED) {
+  console.warn(`[config] Retired steering model replaced by ${effectiveModel}. Update ANTHROPIC_MODEL in local configuration.`);
 }
 
 module.exports = cfg;

@@ -136,3 +136,28 @@ Before deploying the reliability candidate:
 - Validate TV selection while Radio is playing, TV pause/resume, a single-clip playlist looping, and the Radio button during TV playback.
 - Confirm no audible overlap, kiosk acknowledges before Plexamp resumes, recovery status is visible during failures, and the 20-minute programming transitions and Hue remain unchanged.
 - Test application and kiosk restarts. Do not treat hosted mock tests as evidence of physical playback, audio continuity, or codec compatibility.
+
+## AI steering validation
+
+The optional Anthropic picker defaults to `claude-haiku-5-5`; the retired
+`claude-sonnet-4-5` alias and dated ID migrate to the new default. An explicit
+other model is preserved. Update the Pi's local `ANTHROPIC_MODEL` setting
+after validation; never share the API key. The system still selects only
+curator-approved adjacent playlist lanes, not individual songs.
+
+`/state.configHealth.ai` reports configuration and the effective model without
+exposing the key. `/state.steering.picker.lastDecision` distinguishes a Claude
+selection from deterministic fallback (including provider errors, invalid
+choices and missing configuration). An API key being configured does not
+establish that it works. Trigger the configured skip threshold outside the
+blend/dwell window, then confirm an actual Claude decision, the next-track
+playlist handoff and accepted playback with the configured lane pool.
+
+Aggregated listening evidence persists in runtime state by playlist key,
+rather than display name. It ranks the deterministic fallback by past
+play/skip outcomes, and is supplied as context to Claude. Unknown playlist
+sources do not add durable evidence; the last successfully commanded
+playlist associated with an observed track is a proxy, not proof of queue
+ownership if playback was changed outside RSVP. Session-only failed-lane
+markers and in-flight decisions never survive a restart. Verify lane counts
+and persisted evidence before and after a service restart.

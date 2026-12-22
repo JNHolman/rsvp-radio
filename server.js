@@ -366,6 +366,8 @@ const _steering = laneSteering.createSteering({
   skipWindowMs:  cfg.STEERING_SKIP_WINDOW_MS || 10 * 60 * 1000,
   minDwellMs:    cfg.STEERING_MIN_DWELL_MS || 15 * 60 * 1000,
   pickFn:         _lanePickFn,
+  initialEvidence: _persistedRuntime.steeringEvidence,
+  onEvidenceChanged: () => _persistRuntimeState(),
   log: (m) => console.log(m),
 });
 
@@ -769,6 +771,7 @@ function _persistRuntimeState() {
     radioReturn: _radioReturn ? { ..._radioReturn } : null,
     resumeFallbackIssued: _resumeFallbackIssued,
     videoResumeIndex: Object.fromEntries(_videoPlaylistResumeIndex),
+    steeringEvidence: _steering.evidence(),
   });
 }
 
@@ -1708,7 +1711,8 @@ async function pollSessions() {
     // Guard against zero progress (happens when lastState was just reset).
     if (_prevPollTrack && _prevPollTrack.ratingKey !== t.ratingKey) {
       let _wasSkip = false;
-      let _wasCleanPlay = false;
+      let _wasCleanPlay = !_prevPollTrack.isVideo && _prevPollTrack.scrobbled &&
+        lastState.media.durationMs > 0 && lastState.media.viewOffsetMs / lastState.media.durationMs >= 0.70;
       if (!_prevPollTrack.scrobbled && !_prevPollTrack.isVideo &&
           lastState.media.durationMs > 0 && lastState.media.viewOffsetMs > 0) {
         const pct = lastState.media.viewOffsetMs / lastState.media.durationMs;
@@ -1750,10 +1754,11 @@ async function pollSessions() {
       if (!t.isVideo && _automation.enabled && !musicBlend) {
         const steerMode = _isManualActive() ? _manualMode.mode : timeBlockMode;
         if (_wasCleanPlay) {
-          _steering.onCleanPlay();
+          _steering.onCleanPlay({ mode: steerMode, observedLaneKey: _prevPollTrack.commandedPlaylist || "" });
         } else if (_wasSkip) {
           _steering.onSkip(steerMode, _prevPollTrack.ratingKey, {
             canCommit: () => _canSteerMode(steerMode),
+            observedLaneKey: _prevPollTrack.commandedPlaylist || "",
           }).then((nextLane) => {
             if (nextLane) _queueLaneSwitch(nextLane, `${steerMode} skip-steer`, steerMode);
           }).catch((e) => console.warn(`[steering] onSkip error: ${e.message}`));
@@ -1763,7 +1768,8 @@ async function pollSessions() {
 
     // Update prev track — include isVideo so skip guard works correctly
     if (!_prevPollTrack || _prevPollTrack.ratingKey !== t.ratingKey) {
-      _prevPollTrack = { ratingKey: t.ratingKey, title: t.title, artist: t.artist, scrobbled: false, isVideo: t.isVideo || false };
+      _prevPollTrack = { ratingKey: t.ratingKey, title: t.title, artist: t.artist, scrobbled: false, isVideo: t.isVideo || false,
+        commandedPlaylist: _lastCommandedPlaylist };
     }
 
     // ── Mode resolution ──────────────────────────────────────────────────────
@@ -2146,6 +2152,11 @@ app.get("/state",  (_req, res) => {
         rnb:  !!cfg.PLAYLIST_RNB,
       },
       steeringLanes: _steering.snapshot().lanesPerMode,
+      ai: {
+        model: cfg.ANTHROPIC_MODEL,
+        configured: !!cfg.ANTHROPIC_API_KEY,
+        migrated: cfg.ANTHROPIC_MODEL_MIGRATED,
+      },
       analyzer: featureHealth(),
       hue: {
         reachable: _lightsLastResultOk,
