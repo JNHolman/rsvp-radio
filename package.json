@@ -1,7 +1,7 @@
 {
   "name": "rsvp-radio",
   "version": "1.0.0",
-  "description": "RSVP Radio / TV \u2014 adaptive Plex ambience system with Philips Hue lighting",
+  "description": "RSVP Radio / TV — adaptive Plex ambience system with Philips Hue lighting",
   "main": "server.js",
   "engines": {
     "node": ">=18"
@@ -22,10 +22,12 @@
   "dependencies": {
     "dotenv": "17.4.2",
     "express": "5.2.1",
-    "fast-xml-parser": "5.10.1"
+    "fast-xml-parser": "5.12.1"
   },
   "overrides": {
-    "body-parser": "2.3.0"
+    "body-parser": "2.4.0",
+    "proxy-addr": "2.0.8",
+    "qs": "6.16.1"
   },
   "private": true
 }
