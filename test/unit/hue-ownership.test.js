@@ -75,11 +75,12 @@ test("native Hue changes after the fade remain detectable without a false lockou
   assert.equal(detectExternalHueEdit({ ...hue, xy: [0.44, 0.30] }, target, settled), true);
 });
 
-test("Hue adapter still honors physical power-off before any takeover detection", () => {
+test("Hue adapter reports physical power independently of color differences", () => {
   const fs = require("node:fs");
   const path = require("node:path");
   const adapter = fs.readFileSync(path.join(__dirname, "../../hue-adapter.js"), "utf8");
   assert.match(adapter, /typeof on === "boolean" \? on : actionOn/);
-  assert.match(adapter, /if \(isOn && detectExternalHueEdit/);
+  assert.match(adapter, /return \{ ok: true, on: isOn, appColorTakeover: false \}/);
+  assert.doesNotMatch(adapter, /if \(isOn && detectExternalHueEdit/);
   assert.match(adapter, /recordAutomatedWrite\(payload\)/);
 });

@@ -96,19 +96,19 @@ test("/admin/top-songs: topStruck sorted desc by strikes, capped at 10, excludes
 
 // ── /admin/lights/* proxy ────────────────────────────────────────────────────
 
-async function startLightsStub({ initiallyOn = true } = {}) {
+async function startLightsStub({ initiallyOn = true, appColorTakeover = false } = {}) {
   const calls = [];
   let physicalOn = initiallyOn;
   const server = http.createServer((req, res) => {
     let body = "";
     req.on("data", (c) => { body += c; });
     req.on("end", () => {
-      calls.push({ method: req.method, path: req.url, body });
+      calls.push({ method: req.method, path: req.url, body, at: Date.now() });
       if (req.method === "POST" && req.url === "/on") physicalOn = true;
       if (req.method === "POST" && req.url === "/off") physicalOn = false;
       res.writeHead(200, { "Content-Type": "application/json" });
       if (req.method === "GET" && req.url === "/power") {
-        res.end(JSON.stringify({ ok: true, on: physicalOn, appColorTakeover: false }));
+        res.end(JSON.stringify({ ok: true, on: physicalOn, appColorTakeover }));
       } else {
         res.end(JSON.stringify({ ok: true, mock: true }));
       }
@@ -195,8 +195,9 @@ test("/admin/lights/mode/:mode rejects invalid mode with 400", async () => {
   }
 });
 
-test("automatic Hue color matches solar TV phase without changing programming", async () => {
+test("automatic Hue color matches the dynamic solar schedule without changing programming", async () => {
   const lights = await startLightsStub();
+  const startedAt = Date.now();
   const server = await startServer({
     PUBLIC_DIR: makePublicDir({ withAssets: true }),
     LIGHTS_URL: lights.baseUrl,
@@ -210,11 +211,15 @@ test("automatic Hue color matches solar TV phase without changing programming", 
     assert.ok(ambient, "background-matched ambient intent reaches Hue");
     const phase = (await (await fetch(`${server.baseUrl}/api/solar-state`)).json()).phase;
     const payload = JSON.parse(ambient.body);
-    const { ambientTarget } = require("../../intelligence/ambient-light");
-    const expected = ambientTarget(phase, Date.now());
-    assert.ok(Array.isArray(payload.xy) && payload.xy.length === 2);
-    assert.ok(Math.hypot(payload.xy[0] - expected.xy[0], payload.xy[1] - expected.xy[1]) < 0.01);
-    assert.ok(Math.abs(payload.bri - expected.bri) <= 1);
+    const { lightingTarget, FADE_MS } = require("../../intelligence/lighting-cadence");
+    // The server chose the target between startup and the recorded Hue request.
+    // Accept either endpoint of that short interval in case a hold expires.
+    const expected = [startedAt, ambient.at].map(at => lightingTarget("auto", phase, at));
+    assert.ok(Array.isArray(payload.xy) && payload.xy.length === 2 && payload.xy.every(Number.isFinite));
+    assert.ok(expected.some(target =>
+      Math.hypot(payload.xy[0] - target.xy[0], payload.xy[1] - target.xy[1]) < 0.01 &&
+      Math.abs(payload.bri - target.bri) <= 1), "dynamic scheduled color reaches Hue");
+    assert.equal(payload.durMs, FADE_MS);
 
     // A human-selected Hue scene must not be overridden by an automatic sync.
     const override = await fetch(`${server.baseUrl}/admin/lights/mode/rnb`, { method: "POST" });
@@ -244,7 +249,7 @@ test("/admin/lights/* returns 502 when lights service is down", async () => {
   }
 });
 
-test("/features updates analyzer health and relays reactive signal without Chromium", async () => {
+test("/features updates analyzer health without music-driven Hue writes", async () => {
   const lights = await startLightsStub();
   const server = await startServer({
     PUBLIC_DIR: makePublicDir({ withAssets: true }),
@@ -258,10 +263,9 @@ test("/features updates analyzer health and relays reactive signal without Chrom
     });
     assert.equal(featureRes.status, 200);
 
-    for (let i = 0; i < 20 && !lights.calls.some((c) => c.path === "/signal"); i++) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    assert.ok(lights.calls.some((c) => c.path === "/signal"), "server relayed analyzer features to Hue adapter");
+    // Allow the legacy asynchronous signal path time to fire, if reintroduced.
+    await new Promise((r) => setTimeout(r, 500));
+    assert.ok(!lights.calls.some((c) => c.path === "/signal"), "analyzer telemetry must not control Hue");
 
     const health = await (await fetch(`${server.baseUrl}/health`)).json();
     assert.equal(health.analyzer.fresh, true);
@@ -346,6 +350,26 @@ test("Hue app power-off after Auto starts stays off even after the app switches 
     // Explicit Auto is a control action, so may reclaim ownership once on.
     assert.ok(lights.calls.filter(c => c.path === "/ambient").length > before);
     assert.ok(!lights.calls.some(c => c.path === "/on"), "Auto must not send power-on");
+  } finally {
+    await server.stop();
+    await lights.stop();
+  }
+});
+
+test("Hue color edits alone never hold automatic lighting while the bulb is on", async () => {
+  const lights = await startLightsStub({ appColorTakeover: true });
+  const server = await startServer({
+    PUBLIC_DIR: makePublicDir({ withAssets: true }),
+    LIGHTS_URL: lights.baseUrl,
+  });
+  try {
+    const response = await fetch(`${server.baseUrl}/admin/lights/scene/the-tunnel`, { method: "POST" });
+    assert.equal(response.status, 200);
+    const state = await (await fetch(`${server.baseUrl}/state`)).json();
+    assert.equal(state.configHealth.hue.externalHueHold, false);
+    assert.equal(state.configHealth.hue.manualScene, "the-tunnel");
+    assert.ok(lights.calls.some(c => c.path === "/ambient"));
+    assert.ok(!lights.calls.some(c => c.path === "/on"));
   } finally {
     await server.stop();
     await lights.stop();
