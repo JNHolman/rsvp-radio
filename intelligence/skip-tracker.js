@@ -110,7 +110,7 @@ function createTracker(dataPath) {
     return !!e && Number(e.strikes || 0) > 0;
   };
   const getAllExiled = () => Object.values(load()).filter((e) => e.strikes >= 5);
-  return { recordSkip, recordPlay, getStatus, isOnCooldown, getAllExiled };
+  return { recordSkip, recordPlay, getStatus, isOnCooldown, getAllExiled, snapshot:load };
 }
 
 const defaultPath = process.env.SKIP_DATA_PATH || path.join(__dirname, "..", "data", "skip-data.json");

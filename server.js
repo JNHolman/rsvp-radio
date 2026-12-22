@@ -250,6 +250,7 @@ let _automation = _persistedRuntime.automation?.manualStop
   ? { ..._persistedRuntime.automation }
   : { enabled: true, manualStop: false, stoppedMode: null, stoppedAt: 0 };
 function _stopAutomation() {
+  trackDJ?.suspend();
   _automation = { enabled:false, manualStop:true, stoppedMode:blockModeForNow(), stoppedAt:Date.now() };
   // Stop means stop NOW: clear decisions that were queued by automation so a
   // track/clip ending before the next poll cannot fire stale work.
@@ -353,6 +354,26 @@ const _lanePickFn = laneSteering.buildClaudePickFn({
   timeoutMs: cfg.ANTHROPIC_TIMEOUT_MS,
   fetchImpl: fetch,
 });
+const trackDJ = process.env.RSVP_TRACK_DJ === "1" ? require("./intelligence/plex-dj").createPlexDJ({
+  base: cfg.PLEX_BASE,
+  player: process.env.PLEXAMP_BASE || "http://localhost:32500",
+  target: process.env.PLEXAMP_CLIENT_IDENTIFIER || cfg.PLEX_TARGET_CLIENT_IDENTIFIER,
+  token: cfg.PLEX_TOKEN,
+  profiles: path.join(__dirname, "data", "neighborhoods.json"),
+  getRecords: skipTracker.snapshot,
+  pick: _lanePickFn,
+}) : null;
+
+function updateTrackDJ() {
+  if (!trackDJ) return;
+  const key = lastState.media?.ratingKey;
+  const mode = _isManualActive() ? _manualMode.mode : blockModeForNow();
+  const allowed = () => _automation.enabled && _roomOwner === "radio" && !_videoMode.active &&
+    !_videoTransitionInFlight && !_radioReturn && lastState.appState === "AUDIO_PLAYING" &&
+    lastState.media.ratingKey === key && mode === (_isManualActive() ? _manualMode.mode : blockModeForNow());
+  trackDJ.observe({ key, mode, playing: Boolean(key) && allowed(), allowed });
+}
+
 const _steering = laneSteering.createSteering({
   laneMap:       _laneMap,
   skipThreshold: cfg.SKIP_STEER_THRESHOLD,
@@ -672,7 +693,7 @@ async function plexampPauseIfPlaying(token) {
 }
 
 async function plexampResumeIfWePaused() {
-  if (_radioReturn) return false; // only the acknowledged return path may start playback
+  if (_radioReturn || _videoMode.active || _videoTransitionInFlight) return false;
   if (!_plexampPausedByRsvp) return true;
   if (_resumeInFlight) return _resumeInFlight;
   _resumeInFlight = (async () => {
@@ -956,9 +977,9 @@ async function _resumePlexampConfirmed({ fallbackIssued = false, markFallback = 
   }
 }
 
-function _requestRadioReturn() {
+function _requestRadioReturn(recoveringPause = false) {
   if (_radioReturn) return _radioReturn;
-  if (_resumeInFlight || !_videoMode.active) return null;
+  if (_resumeInFlight || (!_videoMode.active && !recoveringPause)) return null;
 
   _radioReturn = {
     id: String(videoEvent.nextVideoStart(_videoMode.startedAt)),
@@ -1013,19 +1034,14 @@ async function enterVideoMode(playlistKey, {
   atClipBoundary = false,
   manualOverride = false,
 } = {}) {
-  if (_radioReturn || _videoTransitionInFlight) return { ok: false, reason: "handoff_in_progress" };
+  if (_resumeInFlight || _radioReturn || _videoTransitionInFlight) return { ok: false, reason: "handoff_in_progress" };
   _videoTransitionInFlight = true;
+  trackDJ?.suspend();
   const handoffToken = _videoHandoffToken;
   try {
-  const clips = await fetchVideoPlaylistItems(playlistKey);
+  const [clips, playlists] = await Promise.all([fetchVideoPlaylistItems(playlistKey), fetchVideoPlaylists()]);
   if (!clips.length) return { ok: false, reason: "empty_or_unreadable_playlist" };
-
-  let title = String(playlistKey);
-  try {
-    const all = await fetchVideoPlaylists();
-    const found = all.find(p => p.ratingKey === String(playlistKey));
-    if (found) title = found.title;
-  } catch (_) {}
+  const title = playlists.find(p => p.ratingKey === String(playlistKey))?.title || String(playlistKey);
 
   const playlistMode = _videoPlaylistMode(title);
   const roomMode = _isManualActive() ? _manualMode.mode : blockModeForNow();
@@ -1072,7 +1088,7 @@ async function enterVideoMode(playlistKey, {
     return { ok: false, reason: "plexamp_pause_unconfirmed" };
   }
   if (handoffToken !== _videoHandoffToken) {
-    if (_roomOwner === "radio" && _plexampPausedByRsvp) await plexampResumeIfWePaused();
+    if (_roomOwner === "radio" && _plexampPausedByRsvp) _requestRadioReturn(true);
     return { ok: false, reason: "handoff_superseded" };
   }
   if (freshTakeover) _radioTakeoverArmed = true;
@@ -1241,7 +1257,10 @@ function setVideoPaused(paused) {
 }
 
 async function exitVideoMode(reason) {
-  if (!_videoMode.active) return;
+  if (!_videoMode.active) {
+    if (reason === "admin-stop" && _videoTransitionInFlight) _bumpVideoHandoffToken();
+    return;
+  }
   console.log(`[video-mode] OFF (${reason})`);
   _videoMode.active = false;
   _videoMode.manualUntil = 0;
@@ -1554,7 +1573,7 @@ function _idleState({ bass, energy, error }) {
 
 // ── Plex poll ─────────────────────────────────────────────────────────────────
 async function pollSessions() {
-  if (_pollInFlight) return;
+  if (_pollInFlight || _videoTransitionInFlight) return;
   _pollInFlight = true;
 
   const { bass, energy } = featuresNow();
@@ -1604,8 +1623,10 @@ async function pollSessions() {
       }
     }
 
+    const pollGeneration = _videoHandoffToken;
     const url = `${cfg.PLEX_BASE}/status/sessions?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}`;
     const r   = await fetchWithTimeout(url, cfg.POLL_TIMEOUT_MS);
+    if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
 
     if (!r.ok) {
       // Transient HTTP failure — do NOT record skip-on-stop here. We treat
@@ -1622,6 +1643,7 @@ async function pollSessions() {
     }
 
     const t = parseSessions(await r.text());
+    if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
 
     if (!t || (!t.title && !t.thumb && !t.artist && !t.album)) {
       // Cached-playback card fallback: sessions look empty, but Plexamp may be
@@ -1631,6 +1653,7 @@ async function pollSessions() {
         const tl = await _plexampTimelineState();
         if (tl.playing && tl.ratingKey) {
           const meta = await _fetchTrackMeta(tl.ratingKey);
+          if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
           if (meta) {
             _maybeRecordStopSkip();          // settle any pending real-session skip
             _prevPollTrack = null;           // fallback path does not skip-track
@@ -1642,6 +1665,7 @@ async function pollSessions() {
         }
       }
       // Genuine stop — record skip-on-stop before clearing prev track.
+      if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
       _maybeRecordStopSkip();
       _steering.cancelPending();
       _currentVideoPath = "";
@@ -1745,7 +1769,8 @@ async function pollSessions() {
       // Only steer audio (never video), only when following the schedule or a
       // manual mode. Skips walk laterally within the current mode; the boundary
       // reset (below) owns vertical moves.
-      if (!t.isVideo && _automation.enabled && !musicBlend) {
+      if (trackDJ && !t.isVideo && (_wasCleanPlay || _wasSkip)) trackDJ.feedback(_wasSkip);
+      if (!trackDJ && !t.isVideo && _automation.enabled && !musicBlend) {
         const steerMode = _isManualActive() ? _manualMode.mode : timeBlockMode;
         if (_wasCleanPlay) {
           _steering.onCleanPlay({ mode: steerMode, observedLaneKey: _prevPollTrack.commandedPlaylist || "" });
@@ -1814,7 +1839,7 @@ async function pollSessions() {
     // minutes centered on the boundary: 80/20, 60/40, 40/60, 20/80. The
     // currently playing track is never cut; the weighted choice becomes the
     // source for the next natural track change.
-    if (resolvedSource === "timeblock" && _automation.enabled && !t.isVideo) {
+    if (!trackDJ && resolvedSource === "timeblock" && _automation.enabled && !t.isVideo) {
       // First-start alignment: outside a blend, align to the schedule at the
       // next natural track change. Inside a blend, the weighted policy owns the
       // next source decision instead of forcing either side.
@@ -1855,6 +1880,7 @@ async function pollSessions() {
       }
     }
 
+    if (_videoTransitionInFlight || _videoMode.active || _radioReturn) return;
     _currentVideoPath = t.isVideo ? (t.localFilePath || "") : "";
 
     // Plex video sessions are intentionally ignored by parseSessions().
@@ -1883,11 +1909,9 @@ async function pollSessions() {
       ? Math.min(1, t.viewOffsetMs / t.durationMs)
       : null;
 
-    const desiredPlaylist = playlistCtl.playlistKeyForMode(resolvedMode, cfg);
+    const desiredPlaylist = trackDJ ? "" : playlistCtl.playlistKeyForMode(resolvedMode, cfg);
 
-    // Lights mode: manual > seed (first-song genre, until boundary) > timeblock.
-    // Decoupled from resolvedMode (the schedule/playlist mode) so the lights
-    // follow the opening song's vibe while music keeps following the schedule.
+    // Session labels are independent of artwork-based Hue scenes.
     let lightsMode = resolvedMode, lightsSource = resolvedSource;
     if (!isVideo && !_isManualActive() && _isSeedActive()) {
       lightsMode   = _seedMode.mode;
@@ -1917,7 +1941,7 @@ async function pollSessions() {
         desiredPlaylist,
         lastCommandedPlaylist: _lastCommandedPlaylist,
         commandAligned: !desiredPlaylist || desiredPlaylist === _lastCommandedPlaylist,
-        blend: (!isVideo && resolvedSource === "timeblock" && _automation.enabled && musicBlend) ? {
+        blend: (!trackDJ && !isVideo && resolvedSource === "timeblock" && _automation.enabled && musicBlend) ? {
           fromMode: musicBlend.fromMode,
           toMode: musicBlend.toMode,
           oldPct: musicBlend.oldPct,
@@ -1943,6 +1967,7 @@ async function pollSessions() {
     lastState = _idleState({ bass, energy, error: "plex_poll_failed" });
   } finally {
     _pollInFlight = false;
+    updateTrackDJ();
   }
 }
 
@@ -2122,6 +2147,7 @@ app.get("/state",  (_req, res) => {
       ...(lastState.plexamp || {}),
       pausedByRsvpVideo: _plexampPausedByRsvp,
     },
+    trackDJ: trackDJ?.status(),
     configHealth: {
       plexTokenSet: !!cfg.PLEX_TOKEN,
       lightsUrl:    cfg.LIGHTS_URL,
@@ -2352,7 +2378,7 @@ app.get("/admin/video-playlists", async (_req, res) => {
 app.post("/admin/video/play/:playlistKey", async (req, res) => {
   const key = String(req.params.playlistKey || "");
   if (!/^\d+$/.test(key)) return res.status(400).json({ ok: false, error: "invalid_playlist_key" });
-  const r = await enterVideoMode(key, { manualOverride: true });
+  const r = await enterVideoMode(key, { manualOverride: true, preservePosition: true });
   if (!r.ok) return res.status(400).json({ ok: false, error: r.reason });
   try { await pollSessions(); } catch (_) {}
   res.json({ ok: true, title: r.title, clips: r.clips, mode: r.mode, manualUntil: r.manualUntil });
@@ -2466,7 +2492,7 @@ app.post("/mode/clear", async (_req, res) => {
     _pendingVideoMode = (blend || !_videoMode.active || _videoMode.mode === scheduledMode)
       ? null
       : scheduledMode;
-  } else {
+  } else if (!trackDJ) {
     if (blend) {
       // Explicitly clearing manual mode during a handoff rejoins the weighted
       // blend instead of forcing 100% of either side.
@@ -2505,7 +2531,7 @@ app.post("/mode/:mode", async (req, res) => {
     } else {
       _pendingVideoMode = mode; // TV remains owner but silent.
     }
-  } else {
+  } else if (!trackDJ) {
     _fireImmediatePlaylistSwitch(mode, "manual override");
   }
   res.json({
@@ -2530,7 +2556,7 @@ app.post("/admin/force-timeblock-sync", async (_req, res) => {
     return res.json({ ok: true, mode, owner: "tv", moved });
   }
 
-  _fireImmediatePlaylistSwitch(mode, "admin force-sync");
+  if (!trackDJ) _fireImmediatePlaylistSwitch(mode, "admin force-sync");
   res.json({ ok: true, mode, owner: "radio" });
 });
 
@@ -2765,6 +2791,7 @@ app.post("/video-failed", async (req, res) => {
   // Best-effort body — browser sends { mediaUrl, ratingKey? }. We can derive
   // ratingKey from mediaUrl ("/media/<key>") if not provided explicitly.
   if (_radioReturn) return res.json({ ok: true, ignored: true, reason: "radio_handoff_in_progress" });
+  if (!_videoMode.active && req.body?.playbackId) return res.json({ ok: true, ignored: true });
   const body      = req.body || {};
   const mediaUrl  = String(body.mediaUrl || "");
   const ratingKey = String(body.ratingKey || videoEvent.ratingKeyFromMediaUrl(mediaUrl) || "");
@@ -2789,13 +2816,12 @@ app.post("/video-failed", async (req, res) => {
     }
     if (recovered.ok && recovered.empty) {
       console.warn(`[video-mode] final playable clip failed (${ratingKey}); returning playback to Radio`);
-      _videoMode = recovered.state;
-      _wasVideoMode = false;
-      _roomOwner = "radio";
-      _videoMeta = null;
-      _bumpVideoHandoffToken();
-      _persistRuntimeState();
-      await plexampResumeIfWePaused();
+      if (_plexampPausedByRsvp) {
+        _requestRadioReturn();
+      } else {
+        await exitVideoMode("admin-stop");
+        lastState = _idleState({ ...featuresNow(), error: "" });
+      }
       return res.json({ ok: true, ratingKey, removed: true, tvContinues: false });
     }
   }

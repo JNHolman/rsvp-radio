@@ -129,3 +129,32 @@ test("an HTTP 200 without confirmed playback remains pending; skip fallback is a
     await new Promise(resolve => receiver.close(resolve));
   }
 });
+
+test("last failed video waits for kiosk release before Radio recovers", async () => {
+  const {server:receiver,state} = fakeReceiver();
+  await new Promise(resolve => receiver.listen(0,"127.0.0.1",resolve));
+  const base = "http://127.0.0.1:" + receiver.address().port;
+  let rsvp;
+  try {
+    rsvp = await startServer({ PUBLIC_DIR:makePublicDir({withAssets:true}), PLEX_BASE:base, PLEXAMP_BASE:base,
+      PLEXAMP_CLIENT_IDENTIFIER:"pi", POLL_MS:"200" });
+    await post(rsvp.baseUrl,"/admin/video/play/41");
+    const media = await eventually(async () => {
+      const value = (await getState(rsvp.baseUrl)).media;
+      return value.playbackId && value;
+    });
+    const result = await post(rsvp.baseUrl,"/video-failed",media);
+    assert.equal(result.body.tvContinues,false);
+    const pending = (await getState(rsvp.baseUrl)).radioReturn;
+    assert.ok(pending?.id);
+    assert.equal(state.play,0);
+    await post(rsvp.baseUrl,"/api/radio-ready",{handoffId:pending.id});
+    await eventually(async () => !(await getState(rsvp.baseUrl)).radioReturn);
+    assert.equal(state.play,1);
+    assert.equal((await post(rsvp.baseUrl,"/video-failed",media)).body.ignored,true);
+    assert.equal(state.play,1);
+  } finally {
+    if (rsvp) await rsvp.stop();
+    await new Promise(resolve => receiver.close(resolve));
+  }
+});
