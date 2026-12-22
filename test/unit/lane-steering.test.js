@@ -7,6 +7,8 @@ const {
   buildLaneMap,
   createSteering,
   buildClaudePickFn,
+  resolvePickerModel,
+  normalizeLaneEvidence,
 } = require("../../intelligence/lane-steering");
 
 // ── parseLanePool ───────────────────────────────────────────────────────────
@@ -202,4 +204,140 @@ test("buildClaudePickFn: aborts a stalled picker request", async () => {
     pick({ mode: "rap", currentLaneName: "A", siblingNames: ["B"], skipCount: 2 }),
     /aborted/,
   );
+});
+
+test("an in-flight AI decision is invalidated by a mode reset", async () => {
+  let finish;
+  const s = createSteering({ laneMap: rapMap(), skipThreshold: 1,
+    pickFn: () => new Promise(resolve => { finish = resolve; }) });
+  s.onBoundaryOrModeChange("rap");
+  const decision = s.onSkip("rap", "first");
+  s.onBoundaryOrModeChange("rap");
+  finish("Bounce");
+  assert.equal(await decision, null);
+  assert.equal(s.currentLane("rap").name, "Trap Anchor");
+});
+
+test("clean playback cancels stale AI and only one decision runs at a time", async () => {
+  let finish;
+  let calls = 0;
+  const s = createSteering({ laneMap: rapMap(), skipThreshold: 1,
+    pickFn: () => { calls++; return new Promise(resolve => { finish = resolve; }); } });
+  const decision = s.onSkip("rap", "first");
+  assert.equal(await s.onSkip("rap", "second"), null);
+  assert.equal(calls, 1);
+  s.onCleanPlay();
+  finish("Memphis");
+  assert.equal(await decision, null);
+  assert.equal(s.snapshot().consecutiveSkips, 0);
+});
+
+test("caller can prevent a stale automatic selection from committing", async () => {
+  let finish;
+  let allowed = true;
+  const s = createSteering({ laneMap: rapMap(), skipThreshold: 1,
+    pickFn: () => new Promise(resolve => { finish = resolve; }) });
+  const decision = s.onSkip("rap", "first", { canCommit: () => allowed });
+  allowed = false;
+  finish("Bounce");
+  assert.equal(await decision, null);
+  assert.equal(s.currentLane("rap").name, "Trap Anchor");
+});
+
+test("AI receives listening evidence and cannot reselect a failed lane while an alternative remains", async () => {
+  const seen = [];
+  const s = createSteering({ laneMap: rapMap(), skipThreshold: 1,
+    pickFn: async (context) => { seen.push(context); return "Trap Anchor"; } });
+  assert.equal((await s.onSkip("rap", "a")).name, "Memphis");
+  assert.equal((await s.onSkip("rap", "b")).name, "Bounce");
+  assert.deepEqual(seen[1].siblingNames, ["Bounce"]);
+  assert.equal(seen[1].candidateStats[0].name, "Bounce");
+  assert.equal(seen[1].candidateStats[0].plays, 0);
+  assert.equal(s.snapshot().picker.lastDecision.source, "fallback");
+});
+
+test("duplicate skip does not inflate listening counts", async () => {
+  const s = createSteering({ laneMap: rapMap(), skipThreshold: 2 });
+  await s.onSkip("rap", "a");
+  await s.onSkip("rap", "a");
+  assert.equal(s.snapshot().laneStats["Trap Anchor"].skips, 1);
+});
+
+test("Claude deadline includes an unresponsive response body", async () => {
+  const pick = buildClaudePickFn({
+    apiKey: "test-key",
+    timeoutMs: 250,
+    fetchImpl: async () => ({ ok: true, json: () => new Promise(() => {}) }),
+  });
+  await assert.rejects(pick({ mode: "rap", siblingNames: ["Memphis"] }), /aborted/);
+});
+
+test("retired Anthropic model is migrated while explicit supported overrides are retained", () => {
+  assert.equal(resolvePickerModel(""), "claude-haiku-5-5");
+  assert.equal(resolvePickerModel("claude-sonnet-4-5"), "claude-haiku-5-5");
+  assert.equal(resolvePickerModel("claude-sonnet-4-5-20250929"), "claude-haiku-5-5");
+  assert.equal(resolvePickerModel("claude-sonnet-5-6"), "claude-sonnet-5-6");
+});
+
+test("default Claude request uses the migrated model without unsupported temperature", async () => {
+  let payload;
+  const pick = buildClaudePickFn({
+    apiKey: "test-key", model: "claude-sonnet-4-5",
+    fetchImpl: async (_url, options) => {
+      payload = JSON.parse(options.body);
+      return { ok: true, json: async () => ({ content: [{ type: "text", text: "Memphis" }] }) };
+    },
+  });
+  assert.equal(await pick({ mode: "rap", siblingNames: ["Memphis"] }), "Memphis");
+  assert.equal(payload.model, "claude-haiku-5-5");
+  assert.deepEqual(payload.thinking, { type: "disabled" });
+  assert.equal(payload.max_tokens, 128);
+  assert.equal(Object.hasOwn(payload, "temperature"), false);
+});
+
+test("evidence-guided fallback persists stable playlist keys and restores them after restart", async () => {
+  const saved = [];
+  const s = createSteering({ laneMap: rapMap(), skipThreshold: 1,
+    initialEvidence: { r1: { plays: 1, skips: 8 }, r2: { plays: 8, skips: 1, successfulRuns: 2 } },
+    onEvidenceChanged: evidence => saved.push(evidence) });
+  assert.equal((await s.onSkip("rap", "old", { observedLaneKey: "r0" })).key, "r2");
+  assert.equal(saved.at(-1).r0.skips, 1);
+  s.onCleanPlay({ observedLaneKey: "r2" });
+  assert.equal(saved.at(-1).r2.plays, 9);
+  const restored = createSteering({ laneMap: rapMap(), initialEvidence: saved.at(-1) });
+  assert.equal(restored.snapshot().laneStats.Bounce.plays, 9);
+  assert.equal(restored.snapshot().laneStats["Trap Anchor"].failedThisSession, false);
+  assert.equal(s.snapshot().picker.lastDecision.fallbackReason, "api_key_not_configured");
+});
+
+test("durable evidence ignores unknown playlist source and attributes old tracks to their known source", async () => {
+  const s = createSteering({ laneMap: rapMap(), skipThreshold: 1 });
+  await s.onSkip("rap", "unknown", { observedLaneKey: "" });
+  assert.equal(s.evidence().r0.skips, 0);
+  s.onCleanPlay({ observedLaneKey: "r0" });
+  assert.equal(s.evidence().r0.plays, 1);
+  assert.equal(s.evidence().r1.plays, 0);
+  s.onCleanPlay({ observedLaneKey: "" });
+  assert.equal(s.evidence().r1.plays, 0);
+});
+
+test("persisted malformed evidence is sanitized", () => {
+  assert.deepEqual(normalizeLaneEvidence({ r1: { plays: -3, skips: "8", successfulRuns: 2 },
+    "bad key": { plays: 1 }, r2: null }), {
+    r1: { plays: 0, skips: 0, successfulRuns: 2 },
+  });
+});
+
+test("provider failure is distinguishable from an invalid choice", async () => {
+  const s = createSteering({ laneMap: rapMap(), skipThreshold: 1,
+    pickFn: async () => { throw new Error("provider unavailable"); } });
+  await s.onSkip("rap", "one");
+  assert.equal(s.snapshot().picker.lastDecision.fallbackReason, "provider_error");
+});
+
+test("clean plays establish the initial mode before any skip", () => {
+  const s = createSteering({ laneMap: rapMap() });
+  s.onCleanPlay({ mode: "rap", observedLaneKey: "r0" });
+  assert.equal(s.evidence().r0.plays, 1);
+  assert.equal(s.snapshot().activeMode, "rap");
 });

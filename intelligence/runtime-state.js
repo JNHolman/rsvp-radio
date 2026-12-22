@@ -3,6 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const { writeJsonAtomic } = require("./atomic-json");
+const { normalizeLaneEvidence } = require("./lane-steering");
 
 const DEFAULT_PATH = process.env.RUNTIME_STATE_PATH || path.join(__dirname, "..", "data", "runtime-state.json");
 const MODES = new Set(["lofi", "lounge", "rap", "rnb"]);
@@ -20,7 +21,10 @@ const DEFAULT_STATE = Object.freeze({
   manualLights: null,
   automation: { enabled: true, manualStop: false, stoppedMode: null, stoppedAt: 0 },
   videoMode: null,
+  radioReturn: null,
+  resumeFallbackIssued: false,
   videoResumeIndex: {},
+  steeringEvidence: {},
 });
 
 function normalizeMode(value) {
@@ -49,6 +53,12 @@ function normalize(raw) {
           ? Math.max(0, Number(src.videoMode.manualUntil))
           : 0,
       }
+    : null;
+
+  // Keep a half-completed TV -> Radio handoff across service restarts.
+  const rr = src.radioReturn;
+  const radioReturn = rr && !vm && /^\d+$/.test(String(rr.id || ""))
+    ? { id: String(rr.id), kioskConfirmed: !!rr.kioskConfirmed, fallbackIssued: !!rr.fallbackIssued, error: String(rr.error || "").slice(0, 128) }
     : null;
 
   const resume = {};
@@ -103,7 +113,10 @@ function normalize(raw) {
     manualLights: ml,
     automation,
     videoMode: vm && vm.playlistKey && vm.clips.length ? vm : null,
+    radioReturn,
+    resumeFallbackIssued: !!src.plexampPausedByRsvp && !!src.resumeFallbackIssued,
     videoResumeIndex: resume,
+    steeringEvidence: normalizeLaneEvidence(src.steeringEvidence),
   };
 }
 

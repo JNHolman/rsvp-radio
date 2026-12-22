@@ -83,14 +83,30 @@ test("video mode: list playlists, play, auto-advance, and Plexamp override", asy
     assert.equal(st.media.mediaUrl, "/media/201", "first clip is active");
     assert.equal(st.media.artist, "Real Artist 201", "video card shows real clip metadata, not playlist name");
 
+    const firstPlaybackId = st.media.playbackId;
+    assert.ok(firstPlaybackId);
     // 3. Clip ends → server advances to clip two
     await fetch(`${server.baseUrl}/api/log`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ event: "ended", mediaUrl: "/media/201" }),
+      body: JSON.stringify({ event: "ended", mediaUrl: "/media/201", playbackId: firstPlaybackId }),
     });
     await delay(400);
     st = await (await fetch(`${server.baseUrl}/state`)).json();
     assert.equal(st.media.mediaUrl, "/media/202", "advanced to second clip");
+
+    // Return to the same media: a stale event from its previous play must not advance it.
+    await fetch(`${server.baseUrl}/admin/video/prev`, { method: "POST" });
+    await delay(400);
+    st = await (await fetch(`${server.baseUrl}/state`)).json();
+    assert.equal(st.media.mediaUrl, "/media/201");
+    assert.notEqual(st.media.playbackId, firstPlaybackId);
+    await fetch(`${server.baseUrl}/api/log`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event: "ended", mediaUrl: "/media/201", playbackId: firstPlaybackId }),
+    });
+    await delay(400);
+    st = await (await fetch(`${server.baseUrl}/state`)).json();
+    assert.equal(st.media.mediaUrl, "/media/201", "old occurrence cannot advance the replay");
 
     // 4. Plexamp starts playing → video mode exits (music wins, sticky)
     state.plexampPlaying = true;

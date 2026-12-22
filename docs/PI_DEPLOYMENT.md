@@ -141,3 +141,42 @@ journalctl --user -u rsvp-analyzer -n 100 --no-pager
 ## Dependency lock
 
 A production snapshot should include `package-lock.json` and use `npm ci`. If the lockfile is absent, the installer warns and falls back to `npm install`; generate and commit the lockfile from an npm-connected machine before treating the dependency graph as frozen.
+
+## Radio / TV remote handoff validation
+
+The existing LAN RSVP Console is the remote. Selecting a Music Videos playlist requests TV ownership; **Radio** requests a return to music, and **Stop** remains a deliberate video stop. The schedule's normal weighted genre transitions remain separate from medium selection; no fixed Radio/TV alternation timer is introduced.
+
+A Radio return is pending until the Pi kiosk stops the video element and acknowledges the specific handoff. Only then does RSVP issue a Plexamp playback command. Direct receiver state must report playing before RSVP clears the pending request. A stalled receiver may receive the historical skip-next recovery once, never repeatedly during retries. The handoff survives process restarts.
+
+Before deploying the reliability candidate:
+- Record the Pi's current Git commit and preserve uncommitted local customizations.
+- Keep the current runtime/configuration and media files unchanged.
+- Refresh the kiosk and Console together (video completion/failure requests now identify a specific playback occurrence).
+- Validate TV selection while Radio is playing, TV pause/resume, a single-clip playlist looping, and the Radio button during TV playback.
+- Confirm no audible overlap, kiosk acknowledges before Plexamp resumes, recovery status is visible during failures, and the 20-minute programming transitions and Hue remain unchanged.
+- Test application and kiosk restarts. Do not treat hosted mock tests as evidence of physical playback, audio continuity, or codec compatibility.
+
+## AI steering validation
+
+The optional Anthropic picker defaults to `claude-haiku-5-5`; the retired
+`claude-sonnet-4-5` alias and dated ID migrate to the new default. An explicit
+other model is preserved. Update the Pi's local `ANTHROPIC_MODEL` setting
+after validation; never share the API key. The system still selects only
+curator-approved adjacent playlist lanes, not individual songs.
+
+`/state.configHealth.ai` reports configuration and the effective model without
+exposing the key. `/state.steering.picker.lastDecision` distinguishes a Claude
+selection from deterministic fallback (including provider errors, invalid
+choices and missing configuration). An API key being configured does not
+establish that it works. Trigger the configured skip threshold outside the
+blend/dwell window, then confirm an actual Claude decision, the next-track
+playlist handoff and accepted playback with the configured lane pool.
+
+Aggregated listening evidence persists in runtime state by playlist key,
+rather than display name. It ranks the deterministic fallback by past
+play/skip outcomes, and is supplied as context to Claude. Unknown playlist
+sources do not add durable evidence; the last successfully commanded
+playlist associated with an observed track is a proxy, not proof of queue
+ownership if playback was changed outside RSVP. Session-only failed-lane
+markers and in-flight decisions never survive a restart. Verify lane counts
+and persisted evidence before and after a service restart.

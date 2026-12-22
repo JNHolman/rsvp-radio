@@ -23,9 +23,21 @@ function activeVideoIdentity(videoMode) {
   };
 }
 
-function eventMatchesActiveVideo({ mediaUrl = "", ratingKey = "" } = {}, videoMode) {
+function nextVideoStart(previous = 0) {
+  const last = Number(previous) || 0;
+  return Math.max(Date.now(), last + 1);
+}
+
+function activePlaybackId(videoMode) {
+  const startedAt = Number(videoMode?.startedAt);
+  return videoMode?.active && Number.isSafeInteger(startedAt) && startedAt > 0 ? String(startedAt) : "";
+}
+
+function eventMatchesActiveVideo({ mediaUrl = "", ratingKey = "", playbackId = "" } = {}, videoMode) {
   const active = activeVideoIdentity(videoMode);
   if (!active.ratingKey) return false;
+  const expectedPlaybackId = activePlaybackId(videoMode);
+  if (expectedPlaybackId && String(playbackId) !== expectedPlaybackId) return false;
   const suppliedKey = ratingKey ? String(ratingKey) : "";
   if (suppliedKey && suppliedKey !== active.ratingKey) return false;
   const suppliedPath = normalizeMediaPath(mediaUrl);
@@ -43,6 +55,8 @@ function ratingKeyFromMediaUrl(mediaUrl) {
 module.exports = {
   normalizeMediaPath,
   activeVideoIdentity,
+  activePlaybackId,
+  nextVideoStart,
   eventMatchesActiveVideo,
   ratingKeyFromMediaUrl,
 };

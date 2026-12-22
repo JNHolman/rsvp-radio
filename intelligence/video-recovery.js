@@ -1,5 +1,7 @@
 "use strict";
 
+const { nextVideoStart } = require("./video-event");
+
 function removeFailedActiveClip(videoMode, ratingKey) {
   if (!videoMode || !videoMode.active || !Array.isArray(videoMode.clips) || !videoMode.clips.length) {
     return { ok: false, reason: "no_active_video", state: videoMode };
@@ -20,7 +22,7 @@ function removeFailedActiveClip(videoMode, ratingKey) {
     ok: true,
     empty: false,
     removedRatingKey: currentKey,
-    state: { ...videoMode, clips, index: nextIndex, startedAt: Date.now() },
+    state: { ...videoMode, clips, index: nextIndex, startedAt: nextVideoStart(videoMode.startedAt) },
   };
 }
 

@@ -98,3 +98,29 @@ test("club scene and its starting time survive restart independently of music", 
   assert.deepEqual(normalize({ manualLights: { mode: "lounge", expiresAt: 1 } }).manualLights,
     { mode: "lounge", startedAt: 0 });
 });
+
+
+test("pending acknowledged or unacknowledged Radio return survives a restart without creating TV ownership", () => {
+  const value = normalize({ plexampPausedByRsvp: true, radioReturn: {
+    id: "123456", kioskConfirmed: true, fallbackIssued: true, error: "plexamp_playback_unconfirmed",
+  } });
+  assert.equal(value.videoMode, null);
+  assert.deepEqual(value.radioReturn, { id: "123456", kioskConfirmed: true, fallbackIssued: true, error: "plexamp_playback_unconfirmed" });
+  assert.equal(normalize({ radioReturn: { id: "bad" } }).radioReturn, null);
+});
+
+test("steering evidence survives runtime reload without restoring session-only flags", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rsvp-lane-evidence-"));
+  try {
+    const store = createStore(path.join(dir, "runtime.json"));
+    assert.equal(store.save({ steeringEvidence: { "42": {
+      plays: 5, skips: 3, successfulRuns: 2, failedThisSession: true, cleanStreak: 2,
+    } } }), true);
+    assert.deepEqual(createStore(store.path).load().steeringEvidence, {
+      "42": { plays: 5, skips: 3, successfulRuns: 2 },
+    });
+    assert.deepEqual(normalize({}).steeringEvidence, {});
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

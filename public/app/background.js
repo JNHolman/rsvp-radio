@@ -271,12 +271,14 @@ let _inMusicMode    = false;
 let _musicActiveKey = null;
 let _cleanupToken   = 0;
 let _musicEnded     = false;
+let _musicDesiredPaused = false;
 // Failed video cooldown — if a mediaUrl fails, don't retry it for 20 seconds
 const _failedUrls   = new Map(); // mediaUrl → failedAtMs
 const FAIL_COOLDOWN_MS = 20000;
 
 function isMusicVideoEnded() { return _musicEnded; }
-function isMusicVideoFailed(mediaUrl) { return _isFailedUrl(mediaUrl); }
+function _videoInstance(mediaUrl, playbackId) { return playbackId || mediaUrl; }
+function isMusicVideoFailed(mediaUrl, playbackId) { return _isFailedUrl(_videoInstance(mediaUrl, playbackId)); }
 
 function _isFailedUrl(mediaUrl) {
   const failedAt = _failedUrls.get(mediaUrl);
@@ -294,13 +296,40 @@ function _showBlackHold(on) {
   if (_blackHold) _blackHold.classList.toggle("on", !!on);
 }
 
+// A failed HTTP acknowledgement must not strand an ended clip. Retries are
+// scoped to the current playback occurrence and stop as soon as it changes.
+async function _reportPlaybackEvent(route, body, token) {
+  let retryMs = 250;
+  while (_cleanupToken === token) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2500);
+    try {
+      const response = await fetch(route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (response.ok) {
+        if (typeof poll === "function") poll();
+        return;
+      }
+    } catch (_) { /* retry while this occurrence remains current */ }
+    finally { clearTimeout(timeout); }
+    if (_cleanupToken !== token) return;
+    await new Promise(resolve => setTimeout(resolve, retryMs));
+    retryMs = Math.min(5000, retryMs * 2);
+  }
+}
+
 // Full cleanup on video failure — invalidates any pending event listeners.
 // Also notifies the server so it can resume Plexamp and stop reporting the
 // failed video as active. Without this, the server stays in video mode while
 // the browser is in audio mode — Plexamp stays paused, no music plays.
-function failMusicVideoMode(mediaUrl) {
+function failMusicVideoMode(mediaUrl, playbackId = "") {
   ++_cleanupToken;
-  if (mediaUrl) _failedUrls.set(mediaUrl, Date.now()); // cooldown this URL
+  if (mediaUrl) _failedUrls.set(_videoInstance(mediaUrl, playbackId), Date.now()); // cooldown this occurrence
+  if (_failedUrls.size > 100) _failedUrls.delete(_failedUrls.keys().next().value);
   _inMusicMode    = false;
   _musicActiveKey = null;
   _musicEnded     = false;
@@ -312,23 +341,18 @@ function failMusicVideoMode(mediaUrl) {
   document.getElementById("nowCard")?.classList.remove("on");
   swapBackgroundIfNeeded(true);
 
-  // Tell the server. Fire-and-forget — never block recovery on this.
-  if (mediaUrl) {
-    fetch("/video-failed", {
-      method:  "POST",
-      headers: { "Content-Type": "application/json" },
-      body:    JSON.stringify({ mediaUrl }),
-    }).catch(() => {});
-  }
+  // Report failure reliably without blocking cleanup or retrying old clips.
+  if (mediaUrl) _reportPlaybackEvent("/video-failed", { mediaUrl, playbackId }, _cleanupToken);
 }
 
-async function enterMusicVideoMode(mediaUrl, playerState = "playing") {
-  if (_inMusicMode && _musicActiveKey === mediaUrl) return;
+async function enterMusicVideoMode(mediaUrl, playerState = "playing", playbackId = "") {
+  const instance = _videoInstance(mediaUrl, playbackId);
+  if (_inMusicMode && _musicActiveKey === instance) return;
   // TV playback always takes priority over an in-progress solar reveal.
   _finishHorizonReveal();
 
   // Don't retry a recently failed video — prevents retry loop
-  if (_isFailedUrl(mediaUrl)) {
+  if (_isFailedUrl(instance)) {
     console.warn("[bg] Skipping recently failed video:", mediaUrl);
     return;
   }
@@ -342,7 +366,7 @@ async function enterMusicVideoMode(mediaUrl, playerState = "playing") {
 
   const myToken = ++_cleanupToken;
 
-  if (_inMusicMode && _musicActiveKey !== mediaUrl) {
+  if (_inMusicMode && _musicActiveKey !== instance) {
     // Hard stop old video audio immediately — don't wait for fade
     try { _musicVideo.pause(); _musicVideo.currentTime = 0; } catch (_) {}
     _musicVideo.removeAttribute("src");
@@ -353,8 +377,9 @@ async function enterMusicVideoMode(mediaUrl, playerState = "playing") {
   }
 
   _inMusicMode    = true;
-  _musicActiveKey = mediaUrl;
+  _musicActiveKey = instance;
   _musicEnded     = false;
+  _musicDesiredPaused = playerState === "paused";
 
   // ── Attach listeners BEFORE setting src ──────────────────────────────────
   // Fast local files can fire events before listeners are attached if src is set first.
@@ -363,7 +388,7 @@ async function enterMusicVideoMode(mediaUrl, playerState = "playing") {
   const loadTimer = setTimeout(() => {
     if (_cleanupToken === myToken) {
       console.warn("[bg] Video metadata timeout:", mediaUrl);
-      failMusicVideoMode(mediaUrl);
+      failMusicVideoMode(mediaUrl, playbackId);
     }
   }, 8000);
 
@@ -372,15 +397,8 @@ async function enterMusicVideoMode(mediaUrl, playerState = "playing") {
     clearTimeout(loadTimer);
     _musicEnded = true;
     console.log("[bg] Video ended naturally");
-    // Tell the server the clip finished so admin video mode can auto-advance.
-    try {
-      const _b = JSON.stringify({ event: "ended", mediaUrl: mediaUrl });
-      if (navigator.sendBeacon) {
-        navigator.sendBeacon("/api/log", new Blob([_b], { type: "application/json" }));
-      } else {
-        fetch("/api/log", { method: "POST", headers: { "Content-Type": "application/json" }, body: _b, keepalive: true }).catch(() => {});
-      }
-    } catch (_) {}
+    // Correlated acknowledgements make retries safe, including repeated media.
+    _reportPlaybackEvent("/api/log", { event: "ended", mediaUrl, playbackId }, myToken);
     _musicVideo.classList.remove("on");
     _showBlackHold(true);
     document.getElementById("nowCard")?.classList.remove("on");
@@ -396,11 +414,13 @@ async function enterMusicVideoMode(mediaUrl, playerState = "playing") {
 
   _musicVideo.addEventListener("loadedmetadata", function onMeta() {
     if (_cleanupToken !== myToken) return;
-    if (playerState !== "paused") {
-      _musicVideo.play().catch((err) => {
-        console.warn("[bg] Video play failed:", err.message);
-        if (_cleanupToken === myToken) failMusicVideoMode(mediaUrl);
-      });
+    if (_musicDesiredPaused) {
+      // A successfully loaded but intentionally paused clip is not a failure.
+      clearTimeout(loadTimer);
+      _showBlackHold(false);
+      _musicVideo.classList.add("on");
+    } else {
+      _playMusicVideo(mediaUrl, playbackId, myToken);
     }
   }, { once: true });
 
@@ -416,6 +436,7 @@ async function enterMusicVideoMode(mediaUrl, playerState = "playing") {
       const body = JSON.stringify({
         event:        "error",
         mediaUrl,
+        playbackId,
         currentTime:  Number.isFinite(_musicVideo.currentTime) ? _musicVideo.currentTime : 0,
         duration:     Number.isFinite(_musicVideo.duration)    ? _musicVideo.duration    : 0,
         readyState:   _musicVideo.readyState,
@@ -430,11 +451,32 @@ async function enterMusicVideoMode(mediaUrl, playerState = "playing") {
       }
     } catch (_) {}
     console.warn("[bg] Video element error:", mediaUrl);
-    failMusicVideoMode(mediaUrl);
+    failMusicVideoMode(mediaUrl, playbackId);
   }, { once: true });
 
   // Set src AFTER listeners are attached
   _musicVideo.src = mediaUrl;
+}
+
+function _playMusicVideo(mediaUrl, playbackId, token) {
+  _musicVideo.play().catch((err) => {
+    if (_cleanupToken !== token || _musicDesiredPaused || err?.name === "AbortError") return;
+    console.warn("[bg] Video play failed:", err.message);
+    failMusicVideoMode(mediaUrl, playbackId);
+  });
+}
+
+function syncMusicVideoState(mediaUrl, playbackId, playerState) {
+  if (!_inMusicMode || _musicActiveKey !== _videoInstance(mediaUrl, playbackId) || _musicEnded) return;
+  const paused = playerState === "paused";
+  if (paused === _musicDesiredPaused) return;
+  _musicDesiredPaused = paused;
+  if (paused) {
+    _musicVideo.pause();
+  } else if (_musicVideo.readyState >= 1) {
+    // Explicit resume only; periodic polling must never restart an ended clip.
+    _playMusicVideo(mediaUrl, playbackId, _cleanupToken);
+  }
 }
 
 function exitMusicVideoMode() {
