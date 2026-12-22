@@ -90,8 +90,14 @@ function setVideoTransport(state) {
   const vm = state.videoMode;
   const label = $("videoResult");
   if (!label) return;
+  if (state.radioReturn) {
+    label.textContent = state.radioReturn.error ? `Returning to Radio · ${state.radioReturn.error}` : state.radioReturn.kioskConfirmed ? "Starting Radio…" : "Waiting for TV to stop…";
+    label.classList.toggle("bad", !!state.radioReturn.error);
+    label.classList.remove("good");
+    return;
+  }
   if (!active || !vm) {
-    label.textContent = "Idle · Radio owns the room";
+    label.textContent = state.owner === "tv" ? "Stopped · TV owns the room" : "Idle · Radio owns the room";
     label.classList.remove("bad", "good");
     return;
   }
@@ -298,6 +304,7 @@ document.addEventListener("click", async (event) => {
         "video-prev": "/admin/video/prev",
         "video-next": "/admin/video/next",
         "video-stop": "/admin/video/stop",
+        "video-radio": "/admin/video/radio",
         "plexamp-pause": "/admin/plexamp/pause",
         "plexamp-resume": "/admin/plexamp/resume",
       };

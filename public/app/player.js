@@ -148,6 +148,33 @@ async function poll() {
 
     if (typeof window.renderTvOverlayState === "function") window.renderTvOverlayState(state);
 
+    if (state.radioReturn?.id) {
+      // The receiver must not start while the browser video is still audible.
+      // Stop the real media element first, then acknowledge this exact handoff.
+      exitMusicVideoMode();
+      _prev.isVideo = false;
+      _prev.ratingKey = null;
+      _prev.playbackId = "";
+      _prev.playing = false;
+      _setSurface(false);
+      _el.status.textContent = "RETURNING TO RADIO";
+      _showCard(false);
+      if (!state.radioReturn.kioskConfirmed) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), POLL_TIMEOUT);
+        try {
+          await fetch("/api/radio-ready", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ handoffId: state.radioReturn.id }),
+            signal: controller.signal,
+          });
+        } catch (_) { /* acknowledge again on the next successful state poll */ }
+        finally { clearTimeout(timer); }
+      }
+      return;
+    }
+
     if (!activeMedia) {
       _setStatus("idle");
       _showCard(false);

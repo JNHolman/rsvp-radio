@@ -81,3 +81,13 @@ test("runtime state migrates legacy wrap mode to lounge", () => {
   assert.equal(n.manualLights.mode, "lounge");
   assert.equal(n.automation.stoppedMode, "lounge");
 });
+
+
+test("pending acknowledged or unacknowledged Radio return survives a restart without creating TV ownership", () => {
+  const value = normalize({ plexampPausedByRsvp: true, radioReturn: {
+    id: "123456", kioskConfirmed: true, fallbackIssued: true, error: "plexamp_playback_unconfirmed",
+  } });
+  assert.equal(value.videoMode, null);
+  assert.deepEqual(value.radioReturn, { id: "123456", kioskConfirmed: true, fallbackIssued: true, error: "plexamp_playback_unconfirmed" });
+  assert.equal(normalize({ radioReturn: { id: "bad" } }).radioReturn, null);
+});

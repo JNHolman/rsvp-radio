@@ -122,3 +122,17 @@ journalctl --user -u rsvp-analyzer -n 100 --no-pager
 ## Dependency lock
 
 A production snapshot should include `package-lock.json` and use `npm ci`. If the lockfile is absent, the installer warns and falls back to `npm install`; generate and commit the lockfile from an npm-connected machine before treating the dependency graph as frozen.
+
+## Radio / TV remote handoff validation
+
+The existing LAN RSVP Console is the remote. Selecting a Music Videos playlist requests TV ownership; **Radio** requests a return to music, and **Stop** remains a deliberate video stop. The schedule's normal weighted genre transitions remain separate from medium selection; no fixed Radio/TV alternation timer is introduced.
+
+A Radio return is pending until the Pi kiosk stops the video element and acknowledges the specific handoff. Only then does RSVP issue a Plexamp playback command. Direct receiver state must report playing before RSVP clears the pending request. A stalled receiver may receive the historical skip-next recovery once, never repeatedly during retries. The handoff survives process restarts.
+
+Before deploying the reliability candidate:
+- Record the Pi's current Git commit and preserve uncommitted local customizations.
+- Keep the current runtime/configuration and media files unchanged.
+- Refresh the kiosk and Console together (video completion/failure requests now identify a specific playback occurrence).
+- Validate TV selection while Radio is playing, TV pause/resume, a single-clip playlist looping, and the Radio button during TV playback.
+- Confirm no audible overlap, kiosk acknowledges before Plexamp resumes, recovery status is visible during failures, and the 20-minute programming transitions and Hue remain unchanged.
+- Test application and kiosk restarts. Do not treat hosted mock tests as evidence of physical playback, audio continuity, or codec compatibility.

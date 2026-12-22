@@ -25,7 +25,7 @@ function kiosk() {
     _stage: { classList }, _front: { classList }, _back: { classList },
     _finishHorizonReveal() {}, swapBackgroundIfNeeded() {},
     navigator: { sendBeacon() { return true; } },
-    fetch: async () => ({ ok: true }), Blob, console,
+    fetch: async () => ({ ok: true }), Blob, AbortController, console,
     setTimeout() { return 1; }, clearTimeout() {},
   });
   vm.runInContext(source.slice(start), context);
@@ -60,4 +60,33 @@ test("an explicit resume plays a paused clip once; steady polls and ended clips 
   c.syncMusicVideoState("/media/200", "1000", "paused");
   c.syncMusicVideoState("/media/200", "1000", "playing");
   assert.equal(video.plays, 2);
+});
+
+
+test("the kiosk acknowledges the handoff only after stopping video locally", async () => {
+  const events = [];
+  const node = { textContent: "", replaceChildren() {}, append() {}, classList: { toggle() {} } };
+  const context = vm.createContext({
+    document: {
+      title: "",
+      getElementById: () => node, createElement: () => node, createTextNode: value => value,
+    },
+    window: {},
+    STATE_URL: "/state", POLL_TIMEOUT: 1000,
+    AbortController, setTimeout, clearTimeout,
+    renderTvOverlayState() {},
+    exitMusicVideoMode() { events.push("stopped-video"); },
+    fetch: async (route, opts) => {
+      if (route === "/state") return { ok: true, json: async () => ({
+        media: { type: "idle" }, radioReturn: { id: "42", kioskConfirmed: false },
+      }) };
+      assert.equal(route, "/api/radio-ready");
+      assert.deepEqual(JSON.parse(opts.body), { handoffId: "42" });
+      events.push("acknowledged");
+      return { ok: true };
+    },
+  });
+  vm.runInContext(fs.readFileSync("public/app/player.js", "utf8"), context);
+  await context.poll();
+  assert.deepEqual(events, ["stopped-video", "acknowledged"]);
 });

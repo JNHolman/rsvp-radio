@@ -296,6 +296,32 @@ function _showBlackHold(on) {
   if (_blackHold) _blackHold.classList.toggle("on", !!on);
 }
 
+// A failed HTTP acknowledgement must not strand an ended clip. Retries are
+// scoped to the current playback occurrence and stop as soon as it changes.
+async function _reportPlaybackEvent(route, body, token) {
+  let retryMs = 250;
+  while (_cleanupToken === token) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2500);
+    try {
+      const response = await fetch(route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (response.ok) {
+        if (typeof poll === "function") poll();
+        return;
+      }
+    } catch (_) { /* retry while this occurrence remains current */ }
+    finally { clearTimeout(timeout); }
+    if (_cleanupToken !== token) return;
+    await new Promise(resolve => setTimeout(resolve, retryMs));
+    retryMs = Math.min(5000, retryMs * 2);
+  }
+}
+
 // Full cleanup on video failure — invalidates any pending event listeners.
 // Also notifies the server so it can resume Plexamp and stop reporting the
 // failed video as active. Without this, the server stays in video mode while
@@ -315,14 +341,8 @@ function failMusicVideoMode(mediaUrl, playbackId = "") {
   document.getElementById("nowCard")?.classList.remove("on");
   swapBackgroundIfNeeded(true);
 
-  // Tell the server. Fire-and-forget — never block recovery on this.
-  if (mediaUrl) {
-    fetch("/video-failed", {
-      method:  "POST",
-      headers: { "Content-Type": "application/json" },
-      body:    JSON.stringify({ mediaUrl, playbackId }),
-    }).catch(() => {});
-  }
+  // Report failure reliably without blocking cleanup or retrying old clips.
+  if (mediaUrl) _reportPlaybackEvent("/video-failed", { mediaUrl, playbackId }, _cleanupToken);
 }
 
 async function enterMusicVideoMode(mediaUrl, playerState = "playing", playbackId = "") {
@@ -377,15 +397,8 @@ async function enterMusicVideoMode(mediaUrl, playerState = "playing", playbackId
     clearTimeout(loadTimer);
     _musicEnded = true;
     console.log("[bg] Video ended naturally");
-    // Tell the server the clip finished so admin video mode can auto-advance.
-    try {
-      const _b = JSON.stringify({ event: "ended", mediaUrl: mediaUrl, playbackId });
-      if (navigator.sendBeacon) {
-        navigator.sendBeacon("/api/log", new Blob([_b], { type: "application/json" }));
-      } else {
-        fetch("/api/log", { method: "POST", headers: { "Content-Type": "application/json" }, body: _b, keepalive: true }).catch(() => {});
-      }
-    } catch (_) {}
+    // Correlated acknowledgements make retries safe, including repeated media.
+    _reportPlaybackEvent("/api/log", { event: "ended", mediaUrl, playbackId }, myToken);
     _musicVideo.classList.remove("on");
     _showBlackHold(true);
     document.getElementById("nowCard")?.classList.remove("on");

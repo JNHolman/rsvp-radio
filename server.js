@@ -342,6 +342,7 @@ let _suppressedVideoRatingKey = ""; // video ratingKey suppressed after browser 
 // Plexamp is user-controlled; RSVP only steers an
 // already-active session, never starts one from cold.
 function _isPlayingNow() {
+  if (_radioReturn) return false;
   const t = lastState.media?.type;
   const ps = lastState.media?.playerState;
   return (t === "audio" || t === "video") && (ps === "playing" || ps === "paused");
@@ -605,6 +606,8 @@ const PLEXAMP_BASE = process.env.PLEXAMP_BASE || "http://localhost:32500";
 // an SD reflash, silently dropping every resume-after-video. Verified on-device:
 // play to :32500 returns 200 and Plexamp actually plays.
 let _plexampPausedByRsvp = !!_persistedRuntime.plexampPausedByRsvp;
+let _resumeFallbackIssued = !!_persistedRuntime.resumeFallbackIssued;
+let _resumeInFlight = null;
 let _wasVideoMode        = !!_persistedRuntime.wasVideoMode;
 let _videoHandoffToken   = 0; // incremented on every video state transition
 
@@ -674,35 +677,20 @@ async function plexampPauseIfPlaying(token) {
 }
 
 async function plexampResumeIfWePaused() {
-  if (!_plexampPausedByRsvp) return;
-  if (!PLEXAMP_PI_ID) {
-    console.warn("[plexamp] cannot resume: Plexamp client identifier is not configured");
-    return;
-  }
-  // Resume-from-paused STALLS on Plexamp after a reflash (cold cache: ~30-60s
-  // of silence before audio actually starts). skipNext is INSTANT. So instead
-  // of un-pausing the stuck track, we skip to the next track (which starts
-  // playing immediately) and then send play to guarantee a playing state on
-  // builds where skipNext preserves the paused flag. Tradeoff: we advance one
-  // track rather than resuming the exact paused song — acceptable for
-  // background music coming back after a video set.
-  const mk = (cmd) => `${PLEXAMP_BASE}/player/playback/${cmd}?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}&X-Plex-Target-Client-Identifier=${encodeURIComponent(PLEXAMP_PI_ID)}&X-Plex-Client-Identifier=rsvp-radio&commandID=${Date.now()}`;
-  try {
-    const r = await fetchWithTimeout(mk("skipNext"), 3000);
-    // Only clear the flag after Plex confirms the command succeeded. If we
-    // cleared optimistically and it failed, Plexamp would stay paused and we'd
-    // never retry — silent dead-air.
-    if (!r.ok) {
-      console.warn(`[plexamp] resume (skipNext) failed HTTP ${r.status} — keeping paused-by-rsvp flag for retry`);
-      return;
-    }
-    // Best-effort: ensure playing (not paused) state. Non-fatal if it fails.
-    try { await fetchWithTimeout(mk("play"), 3000); } catch (_) {}
-    _setPlexampPausedByRsvp(false);
-    console.log("[plexamp] resumed (skipNext) by RSVP after video mode");
-  } catch (err) {
-    console.warn("[plexamp] resume failed:", err.message, "— keeping paused-by-rsvp flag for retry");
-  }
+  if (_radioReturn) return false; // only the acknowledged return path may start playback
+  if (!_plexampPausedByRsvp) return true;
+  if (_resumeInFlight) return _resumeInFlight;
+  _resumeInFlight = (async () => {
+    const result = await _resumePlexampConfirmed({
+      fallbackIssued: _resumeFallbackIssued,
+      markFallback: () => { _resumeFallbackIssued = true; _persistRuntimeState(); },
+    });
+    if (result.ok) _setPlexampPausedByRsvp(false);
+    else console.warn("[plexamp] resume unconfirmed:", result.reason);
+    return result.ok;
+  })();
+  try { return await _resumeInFlight; }
+  finally { _resumeInFlight = null; }
 }
 
 // ============================================================================
@@ -724,6 +712,9 @@ async function plexampResumeIfWePaused() {
 const _savedVideoMode = _persistedRuntime.videoMode;
 let _roomOwner = _savedVideoMode ? "tv" : "radio"; // sticky: only explicit start of the other medium changes this
 let _pendingVideoMode = null;
+let _radioReturn = _persistedRuntime.radioReturn || null;
+let _radioReturnLastAttempt = 0;
+let _videoTransitionInFlight = false;
 
 let _videoMode = _savedVideoMode ? {
   ..._savedVideoMode,
@@ -775,11 +766,14 @@ function _persistRuntimeState() {
     manualLights: _manualLights ? { ..._manualLights } : null,
     automation: { ..._automation },
     videoMode: _videoMode.active ? { ..._videoMode } : null,
+    radioReturn: _radioReturn ? { ..._radioReturn } : null,
+    resumeFallbackIssued: _resumeFallbackIssued,
     videoResumeIndex: Object.fromEntries(_videoPlaylistResumeIndex),
   });
 }
 
 function _setPlexampPausedByRsvp(value) {
+  if (!value || !_plexampPausedByRsvp) _resumeFallbackIssued = false;
   _plexampPausedByRsvp = !!value;
   _persistRuntimeState();
 }
@@ -873,9 +867,10 @@ async function _plexampStateDirect() {
     if (!r.ok) return "unknown";
     const xml = await r.text();
     const tl = xml.match(/<Timeline\b[^>]*\btype="music"[^>]*>/i);
-    if (!tl) return "stopped";
+    if (!tl) return /<MediaContainer\b/i.test(xml) ? "stopped" : "unknown";
     const stateM = /\bstate="([^"]+)"/i.exec(tl[0]);
-    return stateM ? String(stateM[1]).toLowerCase() : "stopped";
+    const state = stateM ? String(stateM[1]).toLowerCase() : "unknown";
+    return ["playing", "paused", "stopped", "buffering"].includes(state) ? state : "unknown";
   } catch {
     return "unknown";
   }
@@ -885,7 +880,7 @@ async function _waitForPlexampNotPlaying({ timeoutMs = 4000, pollMs = 100 } = {}
   const deadline = Date.now() + timeoutMs;
   while (Date.now() <= deadline) {
     const state = await _plexampStateDirect();
-    if (state !== "unknown" && state !== "playing") return true;
+    if (state === "paused" || state === "stopped") return true;
     if (Date.now() >= deadline) break;
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
@@ -898,7 +893,7 @@ async function _plexampPauseDirect({ preserveExistingPause = false } = {}) {
     console.warn("[video-mode] cannot confirm Plexamp state before TV takeover");
     return false;
   }
-  const wasPlaying = directState === "playing";
+  const wasPlaying = directState === "playing" || directState === "buffering";
   if (!wasPlaying) {
     // Switching from one RSVP TV lane/genre to another must not erase the fact
     // that RSVP already paused Plexamp. That flag is needed for video-failure
@@ -922,12 +917,108 @@ async function _plexampPauseDirect({ preserveExistingPause = false } = {}) {
   }
 }
 
+// A successful HTTP response is not proof of audible playback. Prefer
+// resuming the current track, and preserve the existing verified skipNext
+// workaround as a one-shot fallback only when direct playback stays stalled.
+async function _resumePlexampConfirmed({ fallbackIssued = false, markFallback = () => {} } = {}) {
+  if (!PLEXAMP_PI_ID) return { ok: false, reason: "missing_plexamp_client" };
+  const mk = (command) => `${PLEXAMP_BASE}/player/playback/${command}?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}&X-Plex-Target-Client-Identifier=${encodeURIComponent(PLEXAMP_PI_ID)}&X-Plex-Client-Identifier=rsvp-radio&commandID=${Date.now()}`;
+  const waitPlaying = async () => {
+    const deadline = Date.now() + 1800;
+    let state;
+    do {
+      state = await _plexampStateDirect();
+      if (state === "playing" || state === "unknown") return state;
+      if (Date.now() >= deadline) break;
+      await new Promise(resolve => setTimeout(resolve, 150));
+    } while (Date.now() <= deadline);
+    return state;
+  };
+  try {
+    let state = await _plexampStateDirect();
+    if (state === "playing") return { ok: true };
+    if (state === "unknown") return { ok: false, reason: "plexamp_state_unavailable" };
+    const play = await fetchWithTimeout(mk("play"), 3000);
+    if (!play.ok) return { ok: false, reason: `plexamp_play_http_${play.status}` };
+    state = await waitPlaying();
+    if (state === "playing") return { ok: true };
+    if (state === "unknown") return { ok: false, reason: "plexamp_state_unavailable" };
+    if (!fallbackIssued) {
+      // Record intent before dispatch: an ambiguous timeout must not cause
+      // repeated skips on subsequent polls or after a restart.
+      markFallback();
+      const skip = await fetchWithTimeout(mk("skipNext"), 3000);
+      if (!skip.ok) return { ok: false, reason: `plexamp_skip_http_${skip.status}` };
+      await fetchWithTimeout(mk("play"), 3000);
+      if (await waitPlaying() === "playing") return { ok: true };
+    }
+    return { ok: false, reason: "plexamp_playback_unconfirmed" };
+  } catch (error) {
+    return { ok: false, reason: "plexamp_command_failed" };
+  }
+}
+
+function _requestRadioReturn() {
+  if (_radioReturn) return _radioReturn;
+  if (_resumeInFlight || !_videoMode.active) return null;
+
+  _radioReturn = {
+    id: String(videoEvent.nextVideoStart(_videoMode.startedAt)),
+    kioskConfirmed: false,
+    fallbackIssued: false,
+    error: "",
+  };
+  _radioReturnLastAttempt = 0;
+  _videoMode.active = false;
+  _videoMode.manualUntil = 0;
+  _roomOwner = "radio";
+  _wasVideoMode = false;
+  _radioTakeoverArmed = false;
+  _videoStopSignal = Date.now();
+  _pendingVideoMode = null;
+  _pendingPlaylistSwitch = null;
+  _musicBlendSession = null;
+  _steering.cancelPending();
+  _videoMeta = null;
+  _prevPollTrack = null;
+  _bumpVideoHandoffToken();
+  _persistRuntimeState();
+  // Publish silence first. The kiosk acknowledges its own video element has
+  // stopped before the receiver can be commanded to play.
+  lastState = _idleState({ ...featuresNow(), error: "" });
+  return _radioReturn;
+}
+
+async function _completeRadioReturn() {
+  const request = _radioReturn;
+  if (!request || !request.kioskConfirmed || Date.now() - _radioReturnLastAttempt < 2000) return;
+  _radioReturnLastAttempt = Date.now();
+  const result = await _resumePlexampConfirmed({
+    fallbackIssued: request.fallbackIssued,
+    markFallback: () => { request.fallbackIssued = true; _persistRuntimeState(); },
+  });
+  if (_radioReturn !== request) return;
+  if (result.ok) {
+    _radioReturn = null;
+    _setPlexampPausedByRsvp(false);
+    _firstStartAligned = false;
+    console.log("[video-mode] confirmed TV -> Radio handoff complete");
+  } else {
+    request.error = result.reason;
+    _persistRuntimeState();
+  }
+}
+
 async function enterVideoMode(playlistKey, {
   allowBlendMode = false,
   preservePosition = false,
   atClipBoundary = false,
   manualOverride = false,
 } = {}) {
+  if (_radioReturn || _videoTransitionInFlight) return { ok: false, reason: "handoff_in_progress" };
+  _videoTransitionInFlight = true;
+  const handoffToken = _videoHandoffToken;
+  try {
   const clips = await fetchVideoPlaylistItems(playlistKey);
   if (!clips.length) return { ok: false, reason: "empty_or_unreadable_playlist" };
 
@@ -949,6 +1040,7 @@ async function enterVideoMode(playlistKey, {
     return { ok: false, reason: `playlist_outside_current_block:${playlistMode}:${roomMode}` };
   }
 
+  if (handoffToken !== _videoHandoffToken) return { ok: false, reason: "handoff_superseded" };
   const previous = _videoMode;
   const switchingPlaylist = previous.active && previous.playlistKey && previous.playlistKey !== String(playlistKey);
   if (preservePosition && switchingPlaylist && previous.clips.length) {
@@ -980,6 +1072,10 @@ async function enterVideoMode(playlistKey, {
     const failedState = await _plexampStateDirect();
     if (failedState === "playing") _setPlexampPausedByRsvp(false);
     return { ok: false, reason: "plexamp_pause_unconfirmed" };
+  }
+  if (handoffToken !== _videoHandoffToken) {
+    if (_roomOwner === "radio" && _plexampPausedByRsvp) await plexampResumeIfWePaused();
+    return { ok: false, reason: "handoff_superseded" };
   }
   if (freshTakeover) _radioTakeoverArmed = true;
 
@@ -1014,6 +1110,9 @@ async function enterVideoMode(playlistKey, {
   _persistRuntimeState();
   console.log(`[video-mode] ON -> "${title}" (${clips.length} clips), lights=${_videoMode.mode}${manualUntil ? `, manual-until=${new Date(manualUntil).toISOString()}` : ""}`);
   return { ok: true, clips: clips.length, title, mode: _videoMode.mode, manualUntil };
+  } finally {
+    _videoTransitionInFlight = false;
+  }
 }
 
 async function _switchVideoToMode(mode, options = {}) {
@@ -1126,6 +1225,7 @@ function prevVideoMode() {
   if (!_videoMode.active || !_videoMode.clips.length) return;
   const len = _videoMode.clips.length;
   _videoMode.index = (_videoMode.index - 1 + len) % len;
+  _bumpVideoHandoffToken();
   _videoMode.startedAt = videoEvent.nextVideoStart(_videoMode.startedAt);
   _videoMode.paused = false;
   _videoMeta = null;
@@ -1467,6 +1567,14 @@ async function pollSessions() {
   _maybeResumeAutomationForBlend(musicBlend);
 
   try {
+    if (_radioReturn) {
+      if (_radioReturn.kioskConfirmed) await _completeRadioReturn();
+      if (_radioReturn) {
+        lastState = _idleState({ bass, energy, error: _radioReturn.error });
+        return;
+      }
+    }
+
     // -- Admin video mode override (Pi-local, sticky) --
     // While video mode is active, the SERVER owns video state. The only thing
     // that ends it is OUR Plexamp actually playing (the user started music).
@@ -1484,7 +1592,7 @@ async function pollSessions() {
 
       const directState = await _plexampStateDirect();
       if (!_radioTakeoverArmed) {
-        if (directState !== "unknown" && directState !== "playing") {
+        if (directState === "paused" || directState === "stopped") {
           _radioTakeoverArmed = true;
           console.log("[video-mode] Radio takeover armed after confirmed Plexamp non-playing state");
         }
@@ -2014,7 +2122,9 @@ app.get("/state",  (_req, res) => {
   // Include config health so admin can surface critical configuration errors.
   // (empty PLEX_TOKEN is the big one — silently breaks everything).
   res.json({
-    ...lastState,
+    ...(_radioReturn ? _idleState({ ...featuresNow(), error: _radioReturn.error }) : lastState),
+    owner: _roomOwner,
+    radioReturn: _radioReturn ? { id: _radioReturn.id, kioskConfirmed: _radioReturn.kioskConfirmed, error: _radioReturn.error } : null,
     // Handoff ownership changes can occur between poll snapshots (for example,
     // an aborted Radio -> TV takeover). Always expose the live ownership flag
     // so Admin never shows a stale "paused by RSVP" state.
@@ -2237,6 +2347,7 @@ app.post("/admin/sync-ratings", async (req, res) => {
 });
 
 app.post("/admin/plexamp/pause", async (req, res) => {
+  if (_radioReturn) return res.status(409).json({ ok: false, error: "handoff_in_progress" });
   // LAN-accessible by design for trusted local control devices.
   try {
     await plexampPauseIfPlaying();
@@ -2270,6 +2381,23 @@ app.post("/admin/video/play/:playlistKey", async (req, res) => {
   if (!r.ok) return res.status(400).json({ ok: false, error: r.reason });
   try { await pollSessions(); } catch (_) {}
   res.json({ ok: true, title: r.title, clips: r.clips, mode: r.mode, manualUntil: r.manualUntil });
+});
+
+app.post("/admin/video/radio", async (_req, res) => {
+  const handoff = _requestRadioReturn();
+  if (!handoff) return res.status(409).json({ ok: false, error: "tv_not_active_or_handoff_busy" });
+  res.status(202).json({ ok: true, pending: true, handoffId: handoff.id });
+});
+
+app.post("/api/radio-ready", (req, res) => {
+  if (!localOnlyRequest(req)) return res.status(403).json({ ok: false, error: "local_only" });
+  if (!_radioReturn || String(req.body?.handoffId || "") !== _radioReturn.id) {
+    return res.json({ ok: true, ignored: true });
+  }
+  _radioReturn.kioskConfirmed = true;
+  _persistRuntimeState();
+  pollSessions().catch(() => {});
+  res.json({ ok: true });
 });
 
 app.post("/admin/video/stop", async (_req, res) => {
@@ -2308,6 +2436,11 @@ app.post("/admin/video/resume", async (_req, res) => {
 
 app.post("/admin/plexamp/resume", async (req, res) => {
   // LAN-accessible by design for trusted local control devices.
+  if (_videoMode.active || _radioReturn) {
+    const handoff = _requestRadioReturn();
+    if (!handoff) return res.status(409).json({ ok: false, error: "handoff_busy" });
+    return res.status(202).json({ ok: true, pending: true, handoffId: handoff.id });
+  }
   try {
     await plexampResumeIfWePaused();
     res.json({ ok: true, pausedByRsvp: _plexampPausedByRsvp });
@@ -2668,6 +2801,7 @@ app.post("/video-failed", async (req, res) => {
   if (!localOnlyRequest(req)) return res.status(403).json({ ok: false, error: "local_only" });
   // Best-effort body — browser sends { mediaUrl, ratingKey? }. We can derive
   // ratingKey from mediaUrl ("/media/<key>") if not provided explicitly.
+  if (_radioReturn) return res.json({ ok: true, ignored: true, reason: "radio_handoff_in_progress" });
   const body      = req.body || {};
   const mediaUrl  = String(body.mediaUrl || "");
   const ratingKey = String(body.ratingKey || videoEvent.ratingKeyFromMediaUrl(mediaUrl) || "");
