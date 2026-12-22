@@ -803,6 +803,7 @@ function _xmlDecodeAttr(str) {
 function _videoPlaylistMode(title) {
   const t = String(title || "").toLowerCase();
   if (/r&b|rnb|soul|quiet storm|slow jam|wind ?down|last call/.test(t)) return "rnb";
+  if (/^\s*wrap(?:\s+videos?)?\s*$/.test(t)) return "lounge";
   if (/rap|trap|hip ?hop|drill|club|party|twerk|bounce/.test(t))        return "rap";
   if (/lounge|cocktail|dinner|daytime|pop|dance|edm|funk|house/.test(t)) return "lounge";
   if (/lo-?fi|chill|jazz|ambient|study|focus/.test(t))                  return "lofi";

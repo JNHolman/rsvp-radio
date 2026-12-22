@@ -33,8 +33,9 @@ function makeStub() {
     if (u.startsWith("/playlists")) {
       res.writeHead(200, { "Content-Type": "application/xml" });
       return res.end(
-        '<MediaContainer size="2">' +
-        '<Playlist ratingKey="41" title="Lounge Videos" playlistType="video" smart="0"/>' +
+        '<MediaContainer size="3">' +
+        '<Playlist ratingKey="41" title="WRAP Videos" playlistType="video" smart="0"/>' +
+        '<Playlist ratingKey="42" title="RAP Videos" playlistType="video" smart="0"/>' +
         '<Playlist ratingKey="36" title="All Music" playlistType="audio" smart="1"/>' +
         '</MediaContainer>');
     }
@@ -68,14 +69,16 @@ test("video mode: list playlists, play, auto-advance, and Plexamp override", asy
     let r = await fetch(`${server.baseUrl}/admin/video-playlists`);
     let j = await r.json();
     assert.equal(j.ok, true);
-    assert.equal(j.playlists.length, 1, "only the video-type playlist is listed");
-    assert.equal(j.playlists[0].ratingKey, "41");
+    assert.deepEqual(j.playlists.map(p => p.ratingKey).sort(), ["41", "42"]);
 
-    // 2. Play it → enters video mode; /state synthesizes the first clip
+    r = await fetch(`${server.baseUrl}/admin/video/play/42`, { method: "POST" });
+    assert.equal((await r.json()).mode, "rap");
+
     r = await fetch(`${server.baseUrl}/admin/video/play/41`, { method: "POST" });
     j = await r.json();
     assert.equal(j.ok, true);
     assert.equal(j.clips, 2);
+    assert.equal(j.mode, "lounge", "legacy WRAP Videos belongs to Lounge");
 
     await delay(400); // let a poll run
     let st = await (await fetch(`${server.baseUrl}/state`)).json();
