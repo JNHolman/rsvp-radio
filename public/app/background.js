@@ -23,9 +23,8 @@ let _activeArtwork = null;
 let _horizonTimer = null;
 let _horizonSettleTimer = null;
 
-// The incoming approved image reveals sky -> skyline -> waterfront with a
-// feathered mask; the outgoing image stays underneath for the full 10 seconds.
-// No artwork moves, and the UI and music-video handoffs remain untouched.
+// Reveal stationary artwork from sky to waterfront with a feathered mask.
+// Keep the outgoing image underneath for the full 10-second reveal.
 function _finishHorizonReveal() {
   if (_horizonTimer !== null) {
     clearTimeout(_horizonTimer);
@@ -52,8 +51,7 @@ function _finishHorizonReveal() {
   }, 200);
 }
 
-// Use the approved artwork if the assets were installed on this Pi.
-// Until then, the existing ambient videos remain visible beneath these layers.
+// Ambient videos remain visible when the artwork assets are missing.
 function _setArtworkForSource(src) {
   if (!_artReady || !src) return;
   const requested = src === BG_DAY ? _artDay : _artNight;
@@ -76,10 +74,7 @@ function _setArtworkForSource(src) {
     }
   }
 
-  // A bright daytime skyline requires dark text, while the night scene works
-  // with light lettering. Follow whichever approved artwork ACTUALLY loaded;
-  // never change the media scheduler, solar calculations or Hue behavior.
-  // No phase class means fallback ambient video uses existing default colors.
+  // Match text contrast to the loaded artwork; no phase class uses fallback colors.
   _stage.classList.toggle("art-phase-day", incoming === _artDay);
   _stage.classList.toggle("art-phase-night", incoming === _artNight);
 }

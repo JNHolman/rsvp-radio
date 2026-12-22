@@ -37,7 +37,7 @@ html, body {
 }
 .bgVideo.on { opacity: 1; }
 
-/* Static approved art stays sharp; animations and live UI remain separate. */
+/* Keep artwork, animation, and live UI on separate layers. */
 .artBg {
   position: absolute; inset: 0;
   width: 100%; height: 100%; object-fit: cover;

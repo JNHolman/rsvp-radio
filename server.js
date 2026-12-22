@@ -343,11 +343,9 @@ function _isPlayingNow() {
   return (t === "audio" || t === "video") && (ps === "playing" || ps === "paused");
 }
 
-// ── Skip-driven lateral steering (the brain) ──────────────────────────────────
-// Time boundary owns the vertical axis (mode reset to anchor); this owns the
-// lateral axis (skips walk to a vibe-adjacent lane within the current mode).
-// It only ever decides "switch to playlist X" — playback/lights/video are
-// untouched; the existing machinery handles whatever actually plays.
+// ── Skip-driven playlist steering ─────────────────────────────────────────────
+// Schedule boundaries select the mode anchor; repeated skips select an allowed
+// adjacent lane within that mode. The playback coordinator executes switches.
 const _laneMap = laneSteering.buildLaneMap(cfg);
 const _lanePickFn = laneSteering.buildClaudePickFn({
   apiKey: cfg.ANTHROPIC_API_KEY,

@@ -1,6 +1,6 @@
 /**
  * RSVP controls. The logo opens a LEFT drawer with four sections.
- * Music/lighting scheduling remains owned by the existing server.
+ * The server owns music and lighting scheduling.
  * In the isolated preview, all write controls are intentionally disabled.
  */
 const _brand = document.getElementById("brand");

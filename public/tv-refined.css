@@ -32,9 +32,7 @@
 @media (prefers-reduced-motion:reduce) {
   .artBg.horizon-incoming {animation:none;-webkit-mask-image:none;mask-image:none;}
 }
-/* The water itself now moves: a cropped copy of the approved artwork
-   drifts gently across only the lower waterfront. Portrait, vinyl, skyline,
-   and all UI elements remain completely still. */
+/* Animate only the lower waterfront; keep the rest of the artwork and UI stationary. */
 .artFx {display:none;}
 .stage.art-phase-day:not(.videoMode) .artFx,
 .stage.art-phase-night:not(.videoMode) .artFx {

@@ -15,18 +15,13 @@
   <div class="stage radio-idle">
     <video id="bgA" class="bgVideo" autoplay muted loop playsinline></video>
     <video id="bgB" class="bgVideo" autoplay muted loop playsinline></video>
-    <!-- Approved daytime/nighttime artwork; the old videos remain fallback. -->
+    <!-- Day/night still images overlay the ambient video fallback. -->
     <img id="artDay" class="artBg" alt="" aria-hidden="true" />
     <img id="artNight" class="artBg" alt="" aria-hidden="true" />
     <div id="blackHold" class="blackHold"></div>
     <video id="musicVideo" class="musicVideo" playsinline></video>
     <div class="artFx" aria-hidden="true"></div>
-    <!-- The old ambient-video demo used full-screen vignette and top/bottom
-         shading masks. Those layers darkened the approved day/night artwork,
-         even though RSVP TV/video presentation has not been designed yet.
-         They were removed rather than hidden conditionally. When we design
-         RSVP TV, choose any video-specific treatment deliberately; do not
-         reinstate global shading across Radio's approved artwork. -->
+    <!-- Restrict TV-specific shading to video mode; avoid darkening Radio artwork. -->
 
     <div class="ui">
 

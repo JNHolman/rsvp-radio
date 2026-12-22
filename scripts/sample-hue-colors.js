@@ -3,8 +3,7 @@
 /**
  * One-off, 15-second-per-color swatch preview for the real Hue globe.
  *
- * Shows the original approved day/night artwork anchor swatches, 15 seconds per color.
- * LIVE AUTO now generates many more shades from curated color families.
+ * Shows day/night artwork anchor swatches; live Auto uses generated color families.
  * This legacy sampler remains for comparison only; use the read-only
  * review-hue-spectrum.js contact sheet to inspect generated destinations.
  * --rich remains accepted as an alias for compatibility with earlier tests.

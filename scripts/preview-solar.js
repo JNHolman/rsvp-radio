@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * Isolated, read-only preview for approved artwork and solar transitions.
+ * Isolated, read-only preview for artwork and solar transitions.
  * No Plex, Hue, scheduler, or RSVP orchestration code is started.
  * Start on the Pi:
  *   TZ=America/Kentucky/Louisville node scripts/preview-solar.js
