@@ -254,6 +254,7 @@ function _stopAutomation() {
   _pendingPlaylistSwitch = null;
   _musicBlendSession = null;
   _pendingVideoMode = null;
+  _steering.cancelPending();
   _persistRuntimeState();
 }
 function _startAutomation() {
@@ -370,14 +371,22 @@ const _steering = laneSteering.createSteering({
 // Queue a switch to an explicit lane ratingKey (not a mode). Fires at end of the
 // current track via the same pending mechanism as boundary switches, so a steer
 // never interrupts mid-song. Skipped when idle (never wake cold Plexamp).
-function _queueLaneSwitch(lane, reason) {
+function _canSteerMode(expectedMode) {
+  const manual = _isManualActive();
+  const mode = manual ? _manualMode.mode : blockModeForNow();
+  return _roomOwner === "radio" && !_videoMode.active && _automation.enabled &&
+    mode === expectedMode && (manual || !timeblocks.getMusicBlendState(new Date())) &&
+    !_pendingPlaylistSwitch && _isPlayingNow();
+}
+
+function _queueLaneSwitch(lane, reason, expectedMode) {
   if (!lane || !lane.key) return;
-  if (!_isPlayingNow()) {
+  if (!_canSteerMode(expectedMode)) {
     console.log(`[steering] idle — not queueing lane "${lane.name}" (${reason})`);
     return;
   }
   _pendingPlaylistSwitch = {
-    mode:        _steering.snapshot().activeMode || "steer",
+    mode:        expectedMode,
     playlistKey: lane.key,
     queuedAt:    Date.now(),
     reason:      `steer→${lane.name} (${reason})`,
@@ -718,6 +727,7 @@ let _pendingVideoMode = null;
 
 let _videoMode = _savedVideoMode ? {
   ..._savedVideoMode,
+  startedAt: videoEvent.nextVideoStart(_savedVideoMode.startedAt),
   index: Math.min(_savedVideoMode.index || 0, Math.max(0, _savedVideoMode.clips.length - 1)),
 } : {
   active:        false,
@@ -977,6 +987,7 @@ async function enterVideoMode(playlistKey, {
   // for a medium that is no longer playing and must never fire later as stale work.
   _pendingPlaylistSwitch = null;
   _musicBlendSession = null;
+  _steering.cancelPending();
 
   const savedIndex = preservePosition ? _videoPlaylistResumeIndex.get(String(playlistKey)) : undefined;
   const startIndex = Number.isInteger(savedIndex) && savedIndex >= 0 && savedIndex < clips.length ? savedIndex : 0;
@@ -991,7 +1002,7 @@ async function enterVideoMode(playlistKey, {
     clips,
     index:         startIndex,
     mode:          playlistMode,
-    startedAt:     Date.now(),
+    startedAt:     videoEvent.nextVideoStart(previous.startedAt),
     paused:        false,
     manualUntil,
   };
@@ -1042,8 +1053,12 @@ async function _steerVideoLaneAfterSkip(ratingKey) {
   return !!r.ok;
 }
 
+let _videoAdvanceInFlight = false;
 async function advanceVideoMode({ skipped = false } = {}) {
-  if (!_videoMode.active || !_videoMode.clips.length) return;
+  if (_videoAdvanceInFlight || !_videoMode.active || !_videoMode.clips.length) return;
+  _videoAdvanceInFlight = true;
+  try {
+  const instance = videoEvent.activePlaybackId(_videoMode);
   const finished = _videoMode.clips[_videoMode.index];
 
   // Settle reputation for the clip that actually ended BEFORE switching lanes
@@ -1090,13 +1105,18 @@ async function advanceVideoMode({ skipped = false } = {}) {
     }
   }
 
+  // A remote action may have replaced/stopped the clip during a network call.
+  if (!_videoMode.active || videoEvent.activePlaybackId(_videoMode) !== instance) return;
   _videoMode.index = (_videoMode.index + 1) % _videoMode.clips.length;
-  _videoMode.startedAt = Date.now();
+  _videoMode.startedAt = videoEvent.nextVideoStart(_videoMode.startedAt);
   _videoMode.paused = false;
   _videoMeta = null;
   _persistRuntimeState();
   const next = _videoMode.clips[_videoMode.index];
   console.log(`[video-mode] advance -> [${_videoMode.index + 1}/${_videoMode.clips.length}] "${(next && (next.title || next.ratingKey)) || "?"}"`);
+  } finally {
+    _videoAdvanceInFlight = false;
+  }
 }
 
 // Step BACK one clip (operator "previous"). Unlike advance, this does not record
@@ -1106,7 +1126,7 @@ function prevVideoMode() {
   if (!_videoMode.active || !_videoMode.clips.length) return;
   const len = _videoMode.clips.length;
   _videoMode.index = (_videoMode.index - 1 + len) % len;
-  _videoMode.startedAt = Date.now();
+  _videoMode.startedAt = videoEvent.nextVideoStart(_videoMode.startedAt);
   _videoMode.paused = false;
   _videoMeta = null;
   _persistRuntimeState();
@@ -1197,6 +1217,7 @@ async function _fetchVideoMeta(ratingKey) {
 async function _videoModeState({ bass, energy }) {
   const clip = _videoMode.clips[_videoMode.index] || {};
   const ratingKey = clip.ratingKey || "";
+  const playbackId = videoEvent.activePlaybackId(_videoMode);
   const mode = _videoMode.mode || blockModeForNow();
 
   // Pull the clip's real metadata. Title/artist come from the file path
@@ -1207,6 +1228,8 @@ async function _videoModeState({ bass, energy }) {
     if (_videoMeta && _videoMeta.ratingKey === ratingKey) meta = _videoMeta;
     else { meta = await _fetchVideoMeta(ratingKey); _videoMeta = meta; }
   }
+  // A late metadata response must not combine the previous clip with a new playback ID.
+  if (playbackId !== videoEvent.activePlaybackId(_videoMode)) return lastState;
   const plexArt = meta ? buildPlexArtUrl(meta.thumb) : "";
   const paused  = !!_videoMode.paused;
   const manualVideoActive = _isManualVideoActive();
@@ -1220,6 +1243,7 @@ async function _videoModeState({ bass, energy }) {
       artist:       (meta && meta.artist) || "",                       // line 2: artist
       album:        _videoMode.playlistTitle || "",                    // line 3: playlist
       ratingKey,
+      playbackId,
       artUrl:       plexArt ? `/art?url=${encodeURIComponent(plexArt)}` : "",
       mediaUrl:     ratingKey ? `/media/${ratingKey}` : "",
       viewOffsetMs: 0,
@@ -1514,6 +1538,7 @@ async function pollSessions() {
       }
       // Genuine stop — record skip-on-stop before clearing prev track.
       _maybeRecordStopSkip();
+      _steering.cancelPending();
       _currentVideoPath = "";
       _prevPollTrack    = null;
       if (_wasVideoMode) {
@@ -1619,8 +1644,10 @@ async function pollSessions() {
         if (_wasCleanPlay) {
           _steering.onCleanPlay();
         } else if (_wasSkip) {
-          _steering.onSkip(steerMode, _prevPollTrack.ratingKey).then((nextLane) => {
-            if (nextLane) _queueLaneSwitch(nextLane, `${steerMode} skip-steer`);
+          _steering.onSkip(steerMode, _prevPollTrack.ratingKey, {
+            canCommit: () => _canSteerMode(steerMode),
+          }).then((nextLane) => {
+            if (nextLane) _queueLaneSwitch(nextLane, `${steerMode} skip-steer`, steerMode);
           }).catch((e) => console.warn(`[steering] onSkip error: ${e.message}`));
         }
       }
@@ -2648,7 +2675,7 @@ app.post("/video-failed", async (req, res) => {
   // A delayed failure beacon from the previous clip must never tear down the
   // clip that is playing now. Server-driven TV mode therefore requires the
   // browser event to identify the currently active clip.
-  if (_videoMode.active && !videoEvent.eventMatchesActiveVideo({ mediaUrl, ratingKey }, _videoMode)) {
+  if (_videoMode.active && !videoEvent.eventMatchesActiveVideo({ mediaUrl, ratingKey, playbackId: body.playbackId }, _videoMode)) {
     console.warn(`[video] ignored stale/unidentified failure for ratingKey=${ratingKey || "(none)"}`);
     return res.json({ ok: true, ignored: true, ratingKey, suppressed: false });
   }

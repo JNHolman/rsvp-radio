@@ -21,7 +21,7 @@ const _el = {
 };
 
 // ── Change detection cache ────────────────────────────────────────────────────
-let _prev = { playing: null, title: null, artist: null, album: null, artUrl: null, mode: null, isVideo: null, ratingKey: null };
+let _prev = { playing: null, title: null, artist: null, album: null, artUrl: null, mode: null, isVideo: null, ratingKey: null, playbackId: "" };
 
 // ── In-flight guard ───────────────────────────────────────────────────────────
 let _busy = false;
@@ -129,7 +129,8 @@ async function poll() {
     try {
       const r = await _fetchWithTimeout(STATE_URL, POLL_TIMEOUT);
       if (r.ok) state = await r.json();
-    } catch (_) { /* network error → treat as idle */ }
+    } catch (_) { /* preserve current display/playback across transient transport failures */ }
+    if (!state || !state.media) return;
 
     const media       = state?.media       || {};
     const mediaType   = media.type         || "idle";
@@ -153,6 +154,7 @@ async function poll() {
       if (_prev.isVideo) {
         _prev.isVideo = false;
         _prev.ratingKey = null;
+        _prev.playbackId = "";
         _setSurface(false);
         exitMusicVideoMode();
       }
@@ -166,22 +168,9 @@ async function poll() {
     const isVideo   = mediaType === "video";
     const ratingKey = String(media.ratingKey || "");
     const mediaUrl  = media.mediaUrl || "";
+    const playbackId = String(media.playbackId || "");
 
     if (!isVideo && _prev.isVideo === null) _setSurface(false);
-
-    // Only pause from poll — never call play() here
-    // play() is called inside enterMusicVideoMode after loadedmetadata
-    // Calling play() from poll can restart a nearly-ended video before ended fires
-    if (isVideo) {
-      const mv = document.getElementById("musicVideo");
-      if (mv) {
-        if (playerState === "paused") {
-          mv.pause();
-        }
-        // Seek sync disabled — polling every 2s causes constant seeks and stuttering.
-        // Plex viewOffsetMs is too unstable at 2s intervals for reliable seek.
-      }
-    }
 
     // ── Playing ───────────────────────────────────────────────────────────────
     if (playing && _prev.playing !== true) {
@@ -191,11 +180,11 @@ async function poll() {
     const sameVideo = isVideo &&
       _prev.isVideo &&
       _prev.ratingKey &&
-      String(_prev.ratingKey) === ratingKey;
+      String(_prev.ratingKey) === ratingKey && _prev.playbackId === playbackId;
 
     const localEnded = typeof isMusicVideoEnded === "function" && isMusicVideoEnded();
     const localVideoFailed = isVideo && mediaUrl &&
-      typeof isMusicVideoFailed === "function" && isMusicVideoFailed(mediaUrl);
+      typeof isMusicVideoFailed === "function" && isMusicVideoFailed(mediaUrl, playbackId);
 
     // ── Music video mode ──────────────────────────────────────────────────────
     // NEW VIDEO LOADS FIRST — before any ended/failed guard
@@ -203,8 +192,11 @@ async function poll() {
     if (isVideo && mediaUrl && !localVideoFailed && !sameVideo) {
       _prev.isVideo   = isVideo;
       _prev.ratingKey = ratingKey;
+      _prev.playbackId = playbackId;
       _setSurface(true);
-      await enterMusicVideoMode(mediaUrl, playerState || "playing");
+      await enterMusicVideoMode(mediaUrl, playerState || "playing", playbackId);
+    } else if (sameVideo && !localEnded && !localVideoFailed) {
+      syncMusicVideoState(mediaUrl, playbackId, playerState);
     } else if (!isVideo && _prev.isVideo) {
       // Only exit video mode if ratingKey also changed — Plex can misreport
       // a paused video as type "audio", so don't exit just because the type flipped
@@ -213,6 +205,7 @@ async function poll() {
       if (ratingKeyChanged || ratingKeyGone) {
         _prev.isVideo   = false;
         _prev.ratingKey = null;
+        _prev.playbackId = "";
         _setSurface(false);
         exitMusicVideoMode();
       }
