@@ -18,14 +18,17 @@ function source(title) {
 
 function profile(track, pool, verified) {
   const key = String(track.ratingKey);
-  const artist = normalize(track.originalTitle || track.grandparentTitle);
+  let artist = normalize(track.originalTitle || track.grandparentTitle);
   const title = normalize(track.title);
-  if (!/^\d+$/.test(key) || !title || !artist || track.type !== "track") return null;
+  if (!/^\d+$/.test(key) || !title || track.type !== "track") return null;
   const path = track.Media?.[0]?.Part?.[0]?.file || "";
   const record = verified.get(key);
   const matches = record && path.endsWith("/" + record.path) &&
     normalize(record.title) === title && normalize(record.artist) === normalize(track.grandparentTitle);
   const tags = matches ? record : {};
+  if (!pool && matches && ["soul","rnb","rap","reggae"].includes(tags.family)) pool = {family:tags.family,era:Number(tags.era)||0};
+  if (!pool || (!artist && !matches)) return null;
+  if (!artist) artist = "unknown:" + key;
   const bpm = Number(tags.bpm);
   return {
     key, artist, title, family:pool.family, era:pool.era,
@@ -130,4 +133,121 @@ async function choose(options, pick) {
   return fallback;
 }
 
-module.exports = { source, profile, affinity, shortlist, choose };
+
+const RADIO_LANES = {
+  "slow jams":["lounge","soul sessions","bedroom / sensual"],
+  "bedroom / sensual":["slow jams","lounge","soul sessions","blend / rap-r&b"],
+  "lounge":["soul sessions","r&b day party","slow jams","bedroom / sensual","cookout / family reunion"],
+  "soul sessions":["lounge","r&b day party","cookout / family reunion","funk","slow jams","southern soul / trail ride"],
+  "r&b day party":["soul sessions","cookout / family reunion","r&b party / uptempo","blend / rap-r&b","lounge"],
+  "cookout / family reunion":["soul sessions","r&b day party","funk","disco","throwback hits","southern soul / trail ride","r&b party / uptempo"],
+  "funk":["soul sessions","cookout / family reunion","disco","golden age hip-hop"],
+  "disco":["funk","cookout / family reunion","r&b party / uptempo"],
+  "southern soul / trail ride":["soul sessions","cookout / family reunion","r&b day party"],
+  "golden age hip-hop":["funk","throwback hits","blend / rap-r&b","party / club rap","street rap"],
+  "throwback hits":["cookout / family reunion","golden age hip-hop","r&b day party","blend / rap-r&b"],
+  "r&b party / uptempo":["r&b day party","blend / rap-r&b","game night","disco","cookout / family reunion"],
+  "blend / rap-r&b":["r&b day party","r&b party / uptempo","game night","party / club rap","golden age hip-hop","bedroom / sensual"],
+  "game night":["blend / rap-r&b","r&b party / uptempo","party / club rap","twerk","street rap"],
+  "party / club rap":["game night","blend / rap-r&b","twerk","street rap","golden age hip-hop"],
+  "twerk":["game night","party / club rap"],
+  "street rap":["party / club rap","game night","golden age hip-hop","blend / rap-r&b"],
+  "blues":["soul sessions","funk","southern soul / trail ride"],
+};
+
+const PROGRAMS = {
+  morning:["lounge","soul sessions","slow jams","bedroom / sensual"],
+  midday:["r&b day party","soul sessions","lounge","cookout / family reunion"],
+  afternoon:["cookout / family reunion","r&b day party","throwback hits","r&b party / uptempo","funk","disco","southern soul / trail ride"],
+  evening:["game night","party / club rap","r&b party / uptempo","blend / rap-r&b","twerk","street rap"],
+  late:["slow jams","bedroom / sensual","lounge","soul sessions"],
+};
+
+function radioProgram(date, manualMode = "") {
+  const minute = date.getHours()*60 + date.getMinutes();
+  const manual = {lofi:"morning",lounge:"midday",rap:"evening",rnb:"late"}[manualMode];
+  const name = manual || (minute < 240 || minute >= 1380 ? "late" : minute < 600 ? "morning" :
+    minute < 840 ? "midday" : minute < 1020 ? "afternoon" : "evening");
+  const weights = Object.fromEntries(PROGRAMS[name].map((lane,i) => [lane,Math.max(1,6-i)]));
+  if (!manual && minute >= 990 && minute < 1020) {
+    const fraction = (minute-990)/30;
+    for (const lane of Object.keys(weights)) weights[lane] *= 1-fraction;
+    for (const [i,lane] of PROGRAMS.evening.entries()) weights[lane] = (weights[lane] || 0) + Math.max(1,6-i)*fraction;
+  }
+  return weights;
+}
+
+function radioLane(song, held = "") {
+  if (song.neighborhoods.includes(held) && RADIO_LANES[held]) return held;
+  const order = Object.keys(RADIO_LANES).filter(n => n !== "throwback hits").concat("throwback hits");
+  return order.find(n => song.neighborhoods.includes(n)) || "";
+}
+
+function laneDistance(from,to) {
+  const visited = new Set([from]);
+  let frontier = [from];
+  for (let distance=0; frontier.length; distance++) {
+    if (frontier.includes(to)) return distance;
+    frontier = frontier.flatMap(lane => RADIO_LANES[lane] || []).filter(lane => {
+      if (visited.has(lane)) return false;
+      visited.add(lane);
+      return true;
+    });
+  }
+  return 99;
+}
+
+function radioBridge(a,b,relaxed = false) {
+  const fit = affinity(a,b);
+  if (fit !== null) return fit;
+  const same = a.family === b.family;
+  const energyGap = a.energy && b.energy ? Math.abs(a.energy-b.energy) : 0;
+  const eraGap = a.era && b.era ? Math.abs(a.era-b.era)/10 : 0;
+  const evidence = common(a.genre,b.genre) || common(a.mood,b.mood) || common(a.groove,b.groove);
+  const tempo = tempoFit(a.bpm,b.bpm);
+  if (energyGap > 1 || eraGap > (relaxed ? 2 : 1) || tempo < -2) return null;
+  if (!same || (!relaxed && !evidence && !(a.bpm && b.bpm && tempo >= 1))) return null;
+  return 3 + Number(evidence)*2 + tempo - energyGap - eraGap;
+}
+
+async function chooseRadio(options,pick) {
+  const {current, lane:held, clean = 0, skippedLanes = [], date = new Date(), manual = false} = options;
+  const songs = [...options.songs];
+  const lane = radioLane(current,held);
+  const weights = radioProgram(date,manual ? options.mode : "");
+  const destination = Object.keys(weights).sort((a,b) => weights[b]-weights[a])[0];
+  const pivot = options.skips >= (options.skipThreshold ?? 2);
+  const weight = name => weights[name] || 0;
+  const programFit = song => 0.5 * Math.max(0,...song.neighborhoods.map(weight));
+  const distance = name => laneDistance(name,destination);
+  const lanes = (RADIO_LANES[lane] || []).filter(n => pivot ? !skippedLanes.includes(n) :
+    distance(n) < distance(lane) || weight(n) > weight(lane));
+  lanes.sort((a,b) => (weight(b)-2*distance(b))-(weight(a)-2*distance(a)));
+  // Keep a chosen musical role for three accepted songs. Two recent skips may pivot earlier.
+  const paths = (pivot || clean >= 3 || manual) ? lanes : [];
+  const resultFor = async (target, candidates, fitFor, limits = {}) => {
+    const result = await choose({...options,...limits,songs:candidates,programFit,fitFor},pick);
+    return result && {...result,lane:target || radioLane(result.song,lane)};
+  };
+  for (const target of paths) {
+    const candidates = songs.filter(song => song.neighborhoods.includes(target) &&
+      (!pivot || !song.neighborhoods.includes(lane)));
+    const result = await resultFor(target,candidates,(a,b) => {
+      if (a.bpm && b.bpm && tempoFit(a.bpm,b.bpm) < 0) return null;
+      return radioBridge(a,b);
+    });
+    if (result) return result;
+  }
+  const inside = lane ? songs.filter(song => song.neighborhoods.includes(lane)) : songs;
+  for (const limits of [{},{historyLimit:6,artistLimit:1},{historyLimit:0,artistLimit:0,avoidCurrentArtist:false}]) {
+    const result = await resultFor(lane,inside,affinity,limits);
+    if (result) return result;
+  }
+  for (const limits of [{},{historyLimit:6,artistLimit:1},{historyLimit:0,artistLimit:0,avoidCurrentArtist:false}]) {
+    const result = await resultFor("",songs,(a,b) => radioBridge(a,b,true),limits);
+    if (result) return result;
+  }
+  return null;
+}
+
+module.exports = { source, profile, affinity, shortlist, choose, chooseRadio, radioProgram, radioLane };

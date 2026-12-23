@@ -107,6 +107,10 @@ test("cached receiver playback retains Radio skip observations across source cha
     const snapshot = await observed(server.baseUrl, s => s.media.ratingKey === "102");
     assert.equal(snapshot.trackDJ.skips, 2);
     assert.deepEqual((await skips()).map(t => [t.ratingKey, t.strikes]).sort(), [["100", 1], ["101", 1]]);
+    state.playerState = "stopped";
+    await observed(server.baseUrl, s => s.appState === "IDLE");
+    assert.deepEqual((await skips()).map(t => [t.ratingKey, t.strikes]).sort(), [["100", 1], ["101", 1]], "stop is not a skip");
+    assert.equal((await (await fetch(server.baseUrl+"/state")).json()).trackDJ.skips,0);
     assert.equal(state.commands, 0, "track DJ must not replace the caller's queue");
   } finally {
     await server.stop();

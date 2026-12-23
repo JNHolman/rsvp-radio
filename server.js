@@ -119,8 +119,10 @@ function fetchWithTimeout(url, ms, opts = {}) {
 // pass the configured client IDs through.
 
 function parseSessions(xml) {
+  const targetClientId = process.env.PLEXAMP_CLIENT_IDENTIFIER || cfg.PLEX_TARGET_CLIENT_IDENTIFIER || "";
   return plexParser.parseSessions(xml, {
-    targetClientId: cfg.PLEX_TARGET_CLIENT_IDENTIFIER || "",
+    targetClientId,
+    requireTargetTrack: process.env.RSVP_TRACK_DJ === "1" && !!targetClientId,
     // TV is started explicitly from RSVP Admin. Plex remains the catalog,
     // but a stray Plex Web/TV session must never steal media ownership.
     ignoreVideo: true,
@@ -360,6 +362,8 @@ const trackDJ = process.env.RSVP_TRACK_DJ === "1" ? require("./intelligence/plex
   profiles: path.join(__dirname, "data", "neighborhoods.json"),
   getRecords: skipTracker.snapshot,
   pick: _lanePickFn,
+  skipThreshold: cfg.SKIP_STEER_THRESHOLD,
+  skipWindowMs: cfg.STEERING_SKIP_WINDOW_MS || 10 * 60 * 1000,
 }) : null;
 
 function updateTrackDJ() {
@@ -369,7 +373,7 @@ function updateTrackDJ() {
   const allowed = () => _automation.enabled && _roomOwner === "radio" && !_videoMode.active &&
     !_videoTransitionInFlight && !_radioReturn && lastState.appState === "AUDIO_PLAYING" &&
     lastState.media.ratingKey === key && mode === (_isManualActive() ? _manualMode.mode : blockModeForNow());
-  trackDJ.observe({ key, mode, playing: Boolean(key) && allowed(), allowed });
+  trackDJ.observe({ key, mode, manual: _isManualActive(), playing: Boolean(key) && allowed(), allowed });
 }
 
 const _steering = laneSteering.createSteering({
@@ -1469,6 +1473,7 @@ async function _plexampTimelineState() {
     return {
       playerState:  get(/\bstate="([^"]+)"/i).toLowerCase() || "unknown",
       ratingKey:    get(/\bratingKey="(\d+)"/i),
+      queueId:      get(/\bplayQueueID="(\d+)"/i),
       viewOffsetMs: parseInt(get(/\btime="(\d+)"/i) || "0", 10) || 0,
       durationMs:   parseInt(get(/\bduration="(\d+)"/i) || "0", 10) || 0,
     };
@@ -1530,19 +1535,14 @@ function _markPlayCounted(ratingKey) {
   }
 }
 
-// Record skip if a known prev track ended without scrobbling and wasn't a video.
-// Uses lastState.media.viewOffsetMs / durationMs to compute play percentage.
-// Called from idle branches when _prevPollTrack is about to be cleared.
-function _maybeRecordStopSkip() {
-  if (!_prevPollTrack) return;
-  if (_prevPollTrack.scrobbled) return;
-  if (_prevPollTrack.isVideo)   return;
-  const dur  = lastState.media.durationMs   || 0;
+// Stopping is not a dislike. Credit completed listening once; otherwise leave reputation alone.
+function _recordStopCompletion() {
+  if (!_prevPollTrack || _prevPollTrack.scrobbled || _prevPollTrack.isVideo) return;
+  const dur = lastState.media.durationMs || 0;
   const view = lastState.media.viewOffsetMs || 0;
-  if (dur <= 0 || view <= 0) return;
-
-  const pct = view / dur;
-  skipTracker.recordSkip(_prevPollTrack, pct);
+  if (dur <= 0 || view/dur < 0.70 || _playAlreadyCounted(_prevPollTrack.ratingKey)) return;
+  skipTracker.recordPlay(_prevPollTrack);
+  _markPlayCounted(_prevPollTrack.ratingKey);
   plexSync.syncRating(_prevPollTrack.ratingKey, cfg.PLEX_BASE, cfg.PLEX_TOKEN);
 }
 
@@ -1628,9 +1628,7 @@ async function pollSessions() {
     if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
 
     if (!r.ok) {
-      // Transient HTTP failure — do NOT record skip-on-stop here. We treat
-      // Plex blips as transient. Skip-on-stop fires only in the parse-null
-      // branch (a real "Plex says nothing is playing").
+      // A transient Plex error is not listening feedback.
       //
       // Also do NOT resume Plexamp here — a single hiccup while a video is
       // playing would dual-audio for ~2s until the next poll re-pauses.
@@ -1641,13 +1639,18 @@ async function pollSessions() {
       return;
     }
 
-    let t = parseSessions(await r.text());
+    const sessionsXml = await r.text();
+    let t = parseSessions(sessionsXml);
+    let queueId = trackDJ ? plexQueue.parseCurrentQueueContext(sessionsXml,PLEXAMP_PI_ID)?.queueId || "" : "";
+    let confirmedStop = t?.playerState === "stopped";
     let plexampFallback = false;
     if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
 
     if (!t || (!t.title && !t.thumb && !t.artist && !t.album)) {
       t = null;
       const tl = await _plexampTimelineState();
+      confirmedStop = tl.playerState === "stopped";
+      queueId = tl.queueId || "";
       if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
       if (["playing", "paused"].includes(tl.playerState) && tl.ratingKey) {
         const cached = _cachedTrackMeta?.ratingKey === tl.ratingKey ? _cachedTrackMeta : null;
@@ -1665,17 +1668,17 @@ async function pollSessions() {
           return;
         }
       } else if (lastState.plexampFallback && tl.playerState !== "stopped") {
-        // Never penalize a cached track on a receiver outage or buffering.
+        // A receiver outage or buffering is not listening feedback.
         _prevPollTrack = null;
         lastState = _idleState({ bass, energy, error: "plexamp_state_unavailable" });
         return;
       }
     }
 
-    if (!t) {
-      // Genuine stop — record skip-on-stop before clearing prev track.
+    if (!t || confirmedStop) {
+      // Credit completed listening, but do not punish a stop or reset on a transient receiver outage.
       if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
-      _maybeRecordStopSkip();
+      if (confirmedStop) { _recordStopCompletion(); trackDJ?.endSession(); }
       _steering.cancelPending();
       _currentVideoPath = "";
       _prevPollTrack    = null;
@@ -1711,7 +1714,7 @@ async function pollSessions() {
     // video mode and re-pause Plexamp during that window.
     if (t && t.isVideo && t.ratingKey && _suppressedVideoRatingKey === t.ratingKey) {
       // Behave like parse-null: clear video state, resume Plexamp once.
-      // Don't fire skip-on-stop here — the video isn't a track.
+      // Never mark video playback as a music skip.
       _currentVideoPath = "";
       _prevPollTrack    = null;
       if (_wasVideoMode) {
@@ -1749,7 +1752,8 @@ async function pollSessions() {
       let _wasCleanPlay = !_prevPollTrack.isVideo && _prevPollTrack.scrobbled &&
         lastState.media.durationMs > 0 && lastState.media.viewOffsetMs / lastState.media.durationMs >= 0.70;
       if (!_prevPollTrack.scrobbled && !_prevPollTrack.isVideo &&
-          lastState.media.durationMs > 0 && lastState.media.viewOffsetMs > 0) {
+          lastState.media.durationMs > 0 &&
+           ["AUDIO_PLAYING","AUDIO_PAUSED"].includes(lastState.appState)) {
         const pct = lastState.media.viewOffsetMs / lastState.media.durationMs;
         // Same thresholds the skip-tracker uses: <40% = skip, >=70% = clean play.
         if (pct >= 0.70) {
@@ -1762,8 +1766,8 @@ async function pollSessions() {
             _markPlayCounted(_prevPollTrack.ratingKey);
           }
           _wasCleanPlay = true; // steering still sees the clean play even if deduped
-        } else {
-          // Skip or neutral — single-source (webhooks never record these), no dedup.
+        } else if (!(queueId && _prevPollTrack.queueId && queueId !== _prevPollTrack.queueId)) {
+          // A hand-picked replacement queue is a new direction, not a rejected recommendation.
           skipTracker.recordSkip(_prevPollTrack, pct);
           plexSync.syncRating(_prevPollTrack.ratingKey, cfg.PLEX_BASE, cfg.PLEX_TOKEN);
           if (pct < 0.40) _wasSkip = true;
@@ -1786,7 +1790,7 @@ async function pollSessions() {
       // Only steer audio (never video), only when following the schedule or a
       // manual mode. Skips walk laterally within the current mode; the boundary
       // reset (below) owns vertical moves.
-      if (trackDJ && !t.isVideo && (_wasCleanPlay || _wasSkip)) trackDJ.feedback(_wasSkip);
+      if (trackDJ && !t.isVideo && (_wasCleanPlay || _wasSkip)) trackDJ.feedback(_wasSkip,_prevPollTrack.ratingKey);
       if (!trackDJ && !t.isVideo && _automation.enabled && !musicBlend) {
         const steerMode = _isManualActive() ? _manualMode.mode : timeBlockMode;
         if (_wasCleanPlay) {
@@ -1805,8 +1809,8 @@ async function pollSessions() {
     // Update prev track — include isVideo so skip guard works correctly
     if (!_prevPollTrack || _prevPollTrack.ratingKey !== t.ratingKey) {
       _prevPollTrack = { ratingKey: t.ratingKey, title: t.title, artist: t.artist, scrobbled: false, isVideo: t.isVideo || false,
-        commandedPlaylist: _lastCommandedPlaylist };
-    }
+        commandedPlaylist: _lastCommandedPlaylist, queueId };
+    } else if (queueId) _prevPollTrack.queueId = queueId;
 
     // ── Mode resolution ──────────────────────────────────────────────────────
     // Priority: manual > timeblock > seed.
@@ -1977,7 +1981,7 @@ async function pollSessions() {
     };
 
   } catch {
-    // Transient exception — do NOT record skip-on-stop, do NOT resume Plexamp.
+    // A transient exception is not listening feedback; do not resume Plexamp.
     // Same reasoning as the HTTP fail branch above. Plexamp resume fires only
     // in the parse-null branch where Plex genuinely reports no active session.
     _currentVideoPath = "";
@@ -3205,6 +3209,8 @@ app.post("/plex", (req, res) => {
     const ratingKey = payload.Metadata?.ratingKey        || "";
 
     if (event === "media.scrobble") {
+      const playerId = payload.Player?.uuid || payload.Player?.machineIdentifier;
+      if (trackDJ && PLEXAMP_PI_ID && playerId && playerId !== PLEXAMP_PI_ID) return res.sendStatus(200);
       console.log(`[plex-webhook] scrobble | "${title}" by ${artist}`);
       if (_prevPollTrack && _prevPollTrack.ratingKey === ratingKey) {
         _prevPollTrack.scrobbled = true;

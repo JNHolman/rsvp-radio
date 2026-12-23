@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { source, profile, affinity, shortlist, choose } = require("../../intelligence/track-dj");
+const { source, profile, affinity, shortlist, choose, chooseRadio, radioProgram } = require("../../intelligence/track-dj");
 const { cursor, catalog } = require("../../intelligence/plex-dj");
 const { buildClaudePickFn } = require("../../intelligence/lane-steering");
 
@@ -111,4 +111,60 @@ test("a stale selection or truncated play queue cannot authorize an append", () 
   assert.equal(cursor(q,{...ctx,itemId:"7"}),null);
   assert.equal(cursor({...q,playQueueID:11},ctx),null);
   assert.equal(cursor({...q,playQueueTotalCount:undefined},ctx).tail,false);
+});
+
+test("noon seed holds for three clean plays before moving through adjacent daytime roles", async () => {
+  const r = (key,neighborhoods,energy=2) => song(key,{family:"rnb",era:1980,neighborhoods,energy,bpm:90});
+  const sweet = r("1",["slow jams","soul sessions"]);
+  const slow = r("2",["slow jams"]);
+  const soul = r("3",["soul sessions"]);
+  const day = r("4",["r&b day party"],3);
+  const club = r("5",["r&b party / uptempo"],4);
+  const game = r("6",["game night"],4);
+  const options = {...run,current:sweet,songs:[slow,soul,day,club,game],lane:"slow jams",mode:"lounge",
+    date:new Date(2026,11,23,12),clean:2};
+  assert.equal((await chooseRadio(options)).lane,"slow jams");
+  const intoSoul = await chooseRadio({...options,clean:3});
+  assert.equal(intoSoul.lane,"soul sessions");
+  const intoDay = await chooseRadio({...options,current:soul,lane:"soul sessions",clean:3});
+  assert.equal(intoDay.lane,"r&b day party");
+  const evening = {...options,current:day,lane:"r&b day party",date:new Date(2026,11,23,17),clean:3,mode:"rap"};
+  assert.equal((await chooseRadio(evening)).lane,"r&b party / uptempo");
+  assert.equal((await chooseRadio({...evening,current:club,lane:"r&b party / uptempo"})).lane,"game night");
+  const at430 = radioProgram(new Date(2026,11,23,16,30));
+  const at445 = radioProgram(new Date(2026,11,23,16,45));
+  const at5 = radioProgram(new Date(2026,11,23,17));
+  assert.equal(at430["game night"],0);
+  assert.equal(at445["game night"],3);
+  assert.equal(at5["game night"],6);
+  assert.equal(at5["cookout / family reunion"],undefined);
+});
+
+test("two skips explore an adjacent role, while one skip preserves the seed", async () => {
+  const seed = song("1",{family:"rnb",era:1990,neighborhoods:["slow jams"],energy:2,bpm:80});
+  const slow = {...seed,key:"2",artist:"other",title:"slow"};
+  const lounge = {...seed,key:"3",artist:"another",title:"lounge",neighborhoods:["lounge"],bpm:84};
+  const blocked = {...seed,key:"4",artist:"exiled",title:"exiled",neighborhoods:["soul sessions"]};
+  const options = {...run,current:seed,songs:[slow,lounge,blocked],date:new Date(2026,11,23,12),
+    mode:"lounge",lane:"slow jams",clean:0,records:{4:{strikes:5}}};
+  assert.equal((await chooseRadio({...options,skips:1})).song.key,"2");
+  assert.equal((await chooseRadio({...options,skips:2,skippedLanes:["slow jams"]})).song.key,"3");
+});
+
+test("radio relaxes recent repeats, never immediate repeats or permanently exiled tracks", async () => {
+  const seed = song("1",{neighborhoods:["soul sessions"]});
+  const repeat = song("2",{neighborhoods:["soul sessions"]});
+  const exiled = song("3",{neighborhoods:["soul sessions"]});
+  const result = await chooseRadio({...run,current:seed,songs:[seed,repeat,exiled],history:[repeat],
+    lane:"soul sessions",records:{3:{strikes:5}},date:new Date(2026,11,23,12)});
+  assert.equal(result.song.key,"2");
+});
+
+test("reconciled tracks missing from the era playlists can seed Radio by exact identity", async () => {
+  const live = {ratingKey:"9",type:"track",title:"A",grandparentTitle:"",Media:[{Part:[{file:"/mnt/music/RSVP Radio/90s/test.mp3"}]}]};
+  const data = new Map([["9",{title:"A",artist:"",path:"90s/test.mp3",family:"rnb",era:1990,neighborhoods:["Slow Jams"],bpm:85}]]);
+  const songs = await catalog(async route => route === "/playlists" ? {Metadata:[]} : {Metadata:[live]},data);
+  assert.equal(songs.get("9").bpm,85);
+  assert.equal(songs.get("9").family,"rnb");
+  assert.equal(profile({...live,title:"wrong"},null,data),null);
 });

@@ -144,8 +144,9 @@ function parseSessions(xml, options = {}) {
       let tracks = mc.Track;
       if (!tracks) return null;
       if (!Array.isArray(tracks)) tracks = [tracks];
-      const track =
-        tracks.find((t) => t?.Player?.["@_product"] === "Plexamp") || tracks[0];
+      const target = targetId && tracks.find(t => [t?.Player?.["@_machineIdentifier"],t?.Player?.["@_clientIdentifier"]].includes(targetId));
+      if (options.requireTargetTrack && !target) return null;
+      const track = target || tracks.find((t) => t?.Player?.["@_product"] === "Plexamp") || tracks[0];
       if (!track) return null;
       return _extractItem(track, false);
     } catch (_) {
@@ -210,7 +211,12 @@ function parseSessions(xml, options = {}) {
 
   const blocks = _trackBlocks(xml);
   if (!blocks.length) return null;
-  const block   = blocks.find((b) => /<Player\b[^>]*product="Plexamp"/i.test(b)) || blocks[0];
+  const target = targetId && blocks.find(b => {
+    const tag = _first(b, /<Player\b[^>]*>/i);
+    return [_attr(tag,"machineIdentifier"),_attr(tag,"clientIdentifier")].includes(targetId);
+  });
+  if (options.requireTargetTrack && !target) return null;
+  const block   = target || blocks.find((b) => /<Player\b[^>]*product="Plexamp"/i.test(b)) || blocks[0];
   const openTag = _first(block, /<Track\b[^>]*\/?>/i);
   if (!openTag) return null;
   let playerTag = _first(block, /<Player\b[^>]*>/i);

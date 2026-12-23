@@ -400,3 +400,10 @@ test("parseSessions: safe decoder still handles Plex named and numeric entities"
   assert.equal(r.title, "Beyoncé & Jay-Z");
   assert.equal(r.artist, "A & B");
 });
+test("strict Radio receiver selection ignores a separate phone Plexamp session", () => {
+  const phone = '<Track ratingKey="1" title="Phone"><Player machineIdentifier="phone" product="Plexamp" state="playing"/></Track>';
+  const radio = '<Track ratingKey="2" title="Pi"><Player machineIdentifier="pi" product="Plexamp" state="playing"/></Track>';
+  const options = {targetClientId:"pi",requireTargetTrack:true,ignoreVideo:true};
+  assert.equal(plex.parseSessions("<MediaContainer>"+phone+radio+"</MediaContainer>",options).ratingKey,"2");
+  assert.equal(plex.parseSessions("<MediaContainer>"+phone+"</MediaContainer>",options),null);
+});

@@ -9,19 +9,22 @@ const { createPlexDJ } = require("../../intelligence/plex-dj");
 const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
 
 async function fixture(t) {
-  const state = { puts:[], refreshes:0, playing:true, queue:"7", items:[1], reads:0, switches:0 };
+  const state = { puts:[], nextModes:[], refreshes:0, playing:true, current:1, queue:"7", items:[1], reads:0, switches:0 };
   const plex = http.createServer((req,res) => {
     const url = new URL(req.url,"http://localhost");
     const route = url.pathname;
     const send = body => res.end(typeof body === "string" ? body : JSON.stringify({MediaContainer:body}));
     if (route === "/player/timeline/poll") return send(
       '<MediaContainer><Timeline type="music" state="' + (state.playing ? "playing" : "paused") +
-      '" ratingKey="1" playQueueID="' + state.queue + '" playQueueItemID="11"/></MediaContainer>');
+      '" ratingKey="' + state.current + '" playQueueID="' + state.queue + '" playQueueItemID="' + (state.current+10) + '"/></MediaContainer>');
     if (route === "/status/sessions") return send(
       '<MediaContainer><Track ratingKey="1" title="Seed" grandparentTitle="Singer" duration="210000" viewOffset="10000">' +
       '<Player product="Plexamp" machineIdentifier="pi" state="playing"/></Track></MediaContainer>');
     if (route === "/identity") return send({machineIdentifier:"library"});
-    if (route === "/playlists") return send({Metadata:[{playlistType:"audio",title:"70s Funk Soul",ratingKey:"44"}]});
+    if (route === "/playlists") {
+      if (state.failCatalog) {res.statusCode=503;return res.end();}
+      return send({Metadata:[{playlistType:"audio",title:"70s Funk Soul",ratingKey:"44"}]});
+    }
     if (route === "/playlists/44/items") {
       state.onLoad?.();
       return send({Metadata:[1,2].map(n => ({type:"track",ratingKey:String(n),grandparentTitle:"Singer"+n,title:"Song"+n}))});
@@ -29,11 +32,15 @@ async function fixture(t) {
     if (route === "/playQueues/7") {
       if (req.method === "PUT") {
         state.puts.push(url.searchParams.get("uri"));
-        state.items.push(2);
+        const next = url.searchParams.get("next");
+        state.nextModes.push(next);
+        const key = Number(url.searchParams.get("uri").split("/").pop());
+        if (next === "1") state.items.splice(state.items.indexOf(state.current)+1,0,key); else state.items.push(key);
+        if (state.advanceOnPut) {state.current=key;state.advanceOnPut=false;}
         if (state.lostAck) return res.destroy();
       } else state.reads++;
-      return send({playQueueID:7, playQueueVersion:state.items.length,playQueueSelectedItemID:11,
-        playQueueTotalCount:state.items.length,Metadata:state.items.map(n => ({playQueueItemID:n+10,ratingKey:n}))});
+      return send({playQueueID:7, playQueueVersion:state.items.length,playQueueSelectedItemID:state.current+10,
+        playQueueSelectedItemOffset:state.items.indexOf(state.current),playQueueTotalCount:state.items.length,playQueueSourceURI:state.source,playQueueLastAddedItemID:state.added,Metadata:state.items.map(n => ({playQueueItemID:n+10,ratingKey:n}))});
     }
     if (route === "/player/playback/refreshPlayQueue") state.refreshes++;
     if (route === "/player/playback/playMedia" || (route === "/playQueues" && req.method === "POST")) state.switches++;
@@ -46,9 +53,9 @@ async function fixture(t) {
   const dj = createPlexDJ({base,player:base,target:"pi",token:"test",getRecords:() => ({}),clock:() => now});
   const run = () => {
     now += 20000;
-    return dj.observe({key:"1",playing:true,mode:"rap",allowed:() => true});
+    return dj.observe({key:String(state.current),playing:true,mode:"rap",allowed:() => true});
   };
-  return { state, base, dj, run };
+  return { state, base, dj, run, advance:ms => { now += ms; } };
 }
 
 test("a live RSVP poll adds a compatible track without replacing the phone queue", async t => {
@@ -95,4 +102,71 @@ test("existing tracks survive and a lost append acknowledgement cannot duplicate
   state.items = [1];
   await run();
   assert.equal(state.puts.length,1);
+});
+
+test("Radio inserts before the original source queue but respects manually queued Up Next", async t => {
+  const {state,run} = await fixture(t);
+  state.source = "library://library/item/%2Flibrary%2Fmetadata%2F1";
+  state.items = [1,3];
+  state.added = 13;
+  await run();
+  assert.equal(state.puts.length,0);
+  state.added = undefined;
+  await run();
+  assert.deepEqual(state.items,[1,2,3]);
+  assert.deepEqual(state.nextModes,["1"]);
+  assert.equal(state.refreshes,1);
+  await run();
+  assert.equal(state.puts.length,1);
+});
+
+test("lost acknowledgement is verified on the next poll and refresh can be recovered", async t => {
+  const {state,run} = await fixture(t);
+  state.lostAck = true;
+  await run();
+  assert.equal(state.puts.length,1);
+  assert.equal(state.refreshes,0);
+  await run();
+  assert.equal(state.puts.length,1);
+  assert.equal(state.refreshes,1);
+});
+
+test("session feedback expires, clean plays reset skip streak, and a confirmed stop resets direction", async t => {
+  const {dj,run,advance} = await fixture(t);
+  await run();
+  dj.feedback(true); dj.feedback(true);
+  assert.equal(dj.status().skips,2);
+  advance(600001);
+  assert.equal(dj.status().skips,0);
+  dj.feedback(true);
+  dj.feedback(false);
+  assert.equal(dj.status().skips,0);
+  assert.equal(dj.status().clean,1);
+  dj.feedback(true);
+  dj.endSession();
+  assert.equal(dj.status().skips,0);
+  assert.equal(dj.status().clean,0);
+  assert.equal(dj.status().lane,"");
+});
+
+test("a rapid skip to the selected song before acknowledgement retains skip feedback", async t => {
+  const {state,dj,run} = await fixture(t);
+  state.advanceOnPut = true;
+  await run();
+  assert.equal(state.current,2);
+  dj.feedback(true,"1");
+  await run();
+  assert.equal(dj.status().skips,1);
+});
+
+test("temporary catalog refresh failure preserves a usable known-good library", async t => {
+  const {state,dj,run,advance} = await fixture(t);
+  await run();
+  state.current = 2;
+  state.failCatalog = true;
+  advance(31*60000);
+  await run();
+  assert.equal(dj.status().catalog,"stale");
+  assert.equal(state.puts.length,2);
+  assert.equal(state.items.at(-1),1);
 });

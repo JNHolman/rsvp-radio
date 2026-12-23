@@ -1,7 +1,7 @@
 "use strict";
 
 const fs = require("node:fs");
-const { source, profile, choose } = require("./track-dj");
+const { source, profile, chooseRadio, radioLane } = require("./track-dj");
 const { parseTimelineQueueContext, parseCurrentQueueContext } = require("./plex-queue");
 
 function readProfiles(filename) {
@@ -35,10 +35,21 @@ async function catalog(get, verified) {
       if (offset >= Number(page.totalSize ?? list.leafCount ?? offset)) break;
     }
   }
+  // Include reconciled library tracks even when an era playlist omits them.
+  for (const [key] of verified) {
+    if (songs.has(key) || !/^\d+$/.test(key)) continue;
+    try {
+      const track = (await get("/library/metadata/" + key)).Metadata?.[0];
+      const song = track && profile(track,null,verified);
+      if (song?.key === key) songs.set(key,song);
+    } catch (error) {
+      if (error.message !== "plex_http_404") throw error;
+    }
+  }
   return songs;
 }
 
-// A window ending at the playing item is only safe if Plex confirms the absolute tail.
+// Plex marks explicitly queued items with playQueueLastAddedItemID.
 function cursor(queue, ctx) {
   const entries = queue.Metadata;
   if (!Array.isArray(entries) || String(queue.playQueueID) !== ctx.queueId) return null;
@@ -51,15 +62,28 @@ function cursor(queue, ctx) {
   const position = queue.playQueueSelectedItemOffset == null ? Number(queue.offset ?? 0) + index :
     Number(queue.playQueueSelectedItemOffset);
   const tail = index === entries.length-1 && Number.isSafeInteger(total) && total > 0 && position === total-1;
-  return { id, tail, version:String(queue.playQueueVersion ?? ""), count:total };
+  const added = String(queue.playQueueLastAddedItemID || "");
+  const addedIndex = entries.findIndex(item => String(item.playQueueItemID) === added);
+  const manualPending = !!added && (addedIndex < 0 || addedIndex > index);
+  const next = entries[index+1];
+  const positionKnown = Number.isSafeInteger(position) && position >= 0 && position < total;
+  const canInsert = tail || (positionKnown && !!queue.playQueueSourceURI && !!next && !manualPending);
+  return { id, tail, canInsert, manualPending, added, version:String(queue.playQueueVersion ?? ""),
+    count:total, nextId:String(next?.playQueueItemID || ""), nextKey:String(next?.ratingKey || "") };
+
 }
 
-function createPlexDJ({ base, player, target, token, profiles, getRecords, pick, fetchImpl = fetch, clock = Date.now }) {
+function createPlexDJ({ base, player, target, token, profiles, getRecords, pick, skipThreshold = 2, skipWindowMs = 600000, fetchImpl = fetch, clock = Date.now }) {
   const headers = { "X-Plex-Token":token, "X-Plex-Client-Identifier":"rsvp-radio" };
-  const status = { state:"waiting", size:0, matched:0, method:"", refresh:"" };
-  let songs = new Map(), history = [], skips = 0, current = "", lastWrite = "";
+  const status = { state:"waiting", size:0, matched:0, method:"", refresh:"", skipThreshold, skipWindowMs };
+  let songs = new Map(), history = [], current = "", queue = "", lane = "", clean = 0;
+  let skipEvents = [], planned = null, write = null;
   let expires = 0, nextCheck = 0, busy = false, observed = "", epoch = 0;
   const state = name => { status.state = name; };
+  const resetDirection = () => { lane = ""; clean = 0; skipEvents = []; planned = null; };
+  const resetSession = () => { resetDirection(); history = []; current = ""; queue = ""; write = null; };
+  const recentSkips = () => skipEvents.filter(event => clock()-event.at <= skipWindowMs);
+
 
   async function request(host, path, params, method = "GET", json = false) {
     const url = new URL(path,host);
@@ -94,28 +118,77 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
     return { ...item, queue:ctx.queueId, occurrence:ctx.queueId + "/" + item.id };
   }
 
-  async function fill(key, mode, valid) {
+  async function confirmWrite(before,key,valid) {
+    if (!write || write.occurrence !== before.occurrence) return false;
+    if (before.nextKey !== write.key || before.nextId === write.previousNextId) {
+      if (status.refresh !== "sent") state("write_unconfirmed");
+      else state("respecting_queue");
+      return true;
+    }
+    if (!valid() || (await active(key))?.queueId !== before.queue || !valid()) return true;
+    planned = {key:write.key,lane:write.lane};
+    state("queued");
+    if (!write.existing && status.refresh !== "sent") {
+      try {
+        await local("/player/playback/refreshPlayQueue",{playQueueID:before.queue,type:"music"});
+        status.refresh = "sent";
+      } catch { status.refresh = "unconfirmed"; }
+    }
+    return true;
+  }
+
+  async function fill(key, mode, manual, valid) {
     if (!target || !token) return state("receiver_unconfigured");
     const before = await snapshot(key);
     if (!valid()) return;
     if (!before) return state("no_matching_queue");
-    if (!before.tail) return state("respecting_queue");
-    if (lastWrite === before.occurrence) return state("awaiting_advance");
+    if (queue && queue !== before.queue) resetSession();
+    queue = before.queue;
+    if (key !== current) {
+      if (current) history = [...history.slice(-23),current];
+      const chosen = planned || write;
+      if (chosen?.key === key) {
+        if (chosen.lane !== lane) { lane = chosen.lane; clean = 0; }
+      } else if (current) {
+        // A same-queue jump seeds the observed song. Preserve recent skip evidence
+        // even when the receiver advances before an in-flight selection is confirmed.
+        lane = ""; clean = 0;
+      }
+      current = key;
+      planned = null;
+      write = null;
+    }
+    if (await confirmWrite(before,key,valid)) return;
+    if (!before.canInsert) return state("respecting_queue");
 
     if (clock() >= expires) {
-      const loaded = await catalog(get,readProfiles(profiles));
-      if (!loaded.size) return state("empty_catalog");
-      songs = loaded;
-      status.size = songs.size;
-      status.matched = [...songs.values()].filter(song => song.neighborhoods.length).length;
-      expires = clock() + 30*60*1000;
+      try {
+        const loaded = await catalog(get,readProfiles(profiles));
+        if (!loaded.size) {
+          if (!songs.size) return state("empty_catalog");
+          throw Error("empty_catalog");
+        }
+        songs = loaded;
+        status.size = songs.size;
+        status.matched = [...songs.values()].filter(song => song.neighborhoods.length).length;
+        status.bpm = [...songs.values()].filter(song => song.bpm).length;
+        status.catalog = "ready";
+        expires = clock() + 30*60*1000;
+      } catch (error) {
+        if (!songs.size) throw error;
+        status.catalog = "stale";
+        expires = clock() + 60000;
+      }
     }
     if (!valid()) return;
     const seed = songs.get(key);
     if (!seed) return state("unknown_seed");
-    const result = await choose({
+    lane = radioLane(seed,lane);
+    const skips = recentSkips();
+    const result = await chooseRadio({
       current:seed, songs:songs.values(), history:history.map(k => songs.get(k)).filter(Boolean),
-      mode, hour:new Date(clock()).getHours(), records:getRecords(), skips,
+      mode, manual, date:new Date(clock()), records:getRecords(), skips:skips.length, skipThreshold,
+      skippedLanes:skips.map(event => event.lane), clean, lane,
     },pick);
     if (!valid()) return;
     if (!result) return state("no_compatible_track");
@@ -123,56 +196,67 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
     if (!/^[a-z0-9_-]+$/i.test(server || "")) return state("server_unknown");
 
     const check = await snapshot(key);
-    if (!valid() || !check?.tail || check.occurrence !== before.occurrence ||
-        check.version !== before.version || check.count !== before.count) return state("queue_changed");
+    if (!valid() || !check?.canInsert || check.occurrence !== before.occurrence ||
+        check.version !== before.version || check.count !== before.count ||
+        check.added !== before.added || check.nextId !== before.nextId) return state("queue_changed");
 
-    // A timed-out PUT may already have reached Plex. Never replay it for this occurrence.
-    lastWrite = before.occurrence;
+    if (result.song.key === before.nextKey) {
+      write = {occurrence:before.occurrence,key:result.song.key,lane:result.lane,previousNextId:"",existing:true};
+      status.method = result.method;
+      status.refresh = "not_needed";
+      await confirmWrite(check,key,valid);
+      return;
+    }
+
+    // Never duplicate an uncertain write. Subsequent polls can verify it and retry only the refresh.
+    write = {occurrence:before.occurrence,key:result.song.key,lane:result.lane,previousNextId:before.nextId};
     status.method = result.method;
     status.refresh = "";
     const uri = "server://" + server + "/com.plexapp.plugins.library/library/metadata/" + result.song.key;
-    const updated = await request(base,"/playQueues/"+before.queue,{uri,next:0},"PUT",true);
-    if (!valid()) return;
-    if (String(updated?.playQueueID) !== before.queue) return state("write_unconfirmed");
-    const after = await get("/playQueues/"+before.queue,{window:4,center:before.id});
-    const index = after.Metadata?.findIndex(t => String(t.playQueueItemID) === before.id) ?? -1;
-    if (index < 0 || String(after.Metadata[index+1]?.ratingKey) !== result.song.key) return state("write_unconfirmed");
-    if (!valid() || (await active(key))?.queueId !== before.queue || !valid()) return;
-    state("queued");
     try {
-      await local("/player/playback/refreshPlayQueue",{playQueueID:before.queue,type:"music"});
-      status.refresh = "sent";
-    } catch { status.refresh = "unconfirmed"; }
+      await request(base,"/playQueues/"+before.queue,{uri,next:before.tail ? 0 : 1},"PUT",true);
+    } catch (error) {
+      // A documented rejection did not add an item, unlike an ambiguous disconnect.
+      if (/^plex_http_(400|401|403|404)$/.test(error.message)) write = null;
+      throw error;
+    }
+    if (!valid()) return;
+    const after = await snapshot(key);
+    if (!valid() || !after || after.occurrence !== before.occurrence) return state("write_unconfirmed");
+    await confirmWrite(after,key,valid);
   }
 
-  function observe({ key, mode, playing, allowed }) {
+  function observe({ key, mode, manual = false, playing, allowed }) {
     status.mode = mode;
-    const signature = playing ? key + "/" + mode : "";
+    const signature = playing ? key + "/" + mode + "/" + manual : "";
     if (signature !== observed) {
       observed = signature;
       nextCheck = 0;
       epoch++;
     }
     if (!playing || !allowed()) return state("suspended");
-    if (key !== current) {
-      if (current) history = [...history.slice(-23),current];
-      current = key;
-    }
     if (busy || clock() < nextCheck) return;
     const serial = epoch;
     const valid = () => serial === epoch && allowed();
     busy = true;
     nextCheck = clock()+15000;
-    return fill(key,mode,valid).catch(err => {
+    return fill(key,mode,manual,valid).catch(err => {
       if (valid()) state(/^plex_http_\d+$/.test(err.message) ? err.message : "lookup_failed");
     }).finally(() => { busy = false; });
   }
 
   return {
     observe,
-    feedback(skipped) { skips = skipped ? Math.min(skips+1,5) : 0; },
+    feedback(skipped,key = current) {
+      if (skipped) {
+        clean = 0;
+        const song = songs.get(key);
+        skipEvents = [...recentSkips(),{at:clock(),lane:song ? radioLane(song,lane) : lane}].slice(-5);
+      } else { clean++; skipEvents = []; }
+    },
     suspend() { epoch++; observed = ""; state("suspended"); },
-    status:() => ({...status, skips}),
+    endSession() { epoch++; observed = ""; nextCheck = 0; resetSession(); state("waiting"); },
+    status:() => ({...status, lane, clean, skips:recentSkips().length, nextLane:planned?.lane || ""}),
   };
 }
 
