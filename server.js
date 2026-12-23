@@ -38,6 +38,7 @@ const blendPolicy = require("./intelligence/blend-policy");
 
 const videoRecovery = require("./intelligence/video-recovery");
 const videoEvent = require("./intelligence/video-event");
+const videoProgramming = require("./intelligence/video-programming");
 const automationPolicy = require("./intelligence/automation-policy");
 const laneSteering = require("./intelligence/lane-steering");
 const plexParser  = require("./intelligence/plex-parser");
@@ -809,6 +810,8 @@ function _xmlDecodeAttr(str) {
 }
 
 function _videoPlaylistMode(title) {
+  const neighborhood = videoProgramming.neighborhoodForTitle(title);
+  if (neighborhood) return neighborhood.mode;
   const t = String(title || "").toLowerCase();
   if (/r&b|rnb|soul|quiet storm|slow jam|wind ?down|last call/.test(t)) return "rnb";
   if (/^\s*wrap(?:\s+videos?)?\s*$/.test(t)) return "lounge";
@@ -1172,14 +1175,12 @@ function _steerVideoUpcoming() {
 async function _extendAutoVideoQueue() {
   const instance = videoEvent.activePlaybackId(_videoMode);
   const canContinue = () => _videoMode.active && videoEvent.activePlaybackId(_videoMode) === instance;
-  const currentMode = _videoMode.mode;
-  const timeMode = blockModeForNow();
-  const candidates = (await fetchVideoPlaylists()).filter(p =>
-    p.ratingKey !== _videoMode.playlistKey &&
-    (_videoPlaylistMode(p.title) === currentMode || _videoPlaylistMode(p.title) === timeMode));
-  if (!canContinue() || !candidates.length) return false;
-  const weighted = candidates.flatMap(p => Array(_videoPlaylistMode(p.title) === currentMode ? 3 : 2).fill(p));
-  const chosen = weighted[Math.floor(Math.random() * weighted.length)];
+  const playlists = await fetchVideoPlaylists();
+  if (!canContinue()) return false;
+  const chosen = videoProgramming.chooseVideoPlaylist(playlists, {
+    currentKey: _videoMode.playlistKey, currentTitle: _videoMode.playlistTitle,
+  });
+  if (!chosen) return false;
   const clips = await fetchVideoPlaylistItems(chosen.ratingKey);
   if (!canContinue() || !clips.length) return false;
   _videoMode.clips = clips;
@@ -2329,6 +2330,8 @@ app.get("/admin/video/queue", (req, res) => {
     active: _videoMode.active, paused: _videoMode.paused, transitioning: !!(_radioReturn || _videoTransitionInFlight),
     playlistKey: _videoMode.playlistKey, title: _videoMode.playlistTitle,
     index: _videoMode.index, repeat: _videoMode.repeat, shuffle: _videoMode.shuffle, adaptive: _videoMode.adaptive, autoProgram: _videoMode.autoProgram,
+    daypart: videoProgramming.daypartForDate().label,
+    neighborhood: videoProgramming.neighborhoodForTitle(_videoMode.playlistTitle)?.name || "",
     positionMs: _videoSeek?.positionMs ?? (_videoMode.positionMs || 0),
     durationMs: _videoMode.durationMs || _videoMeta?.duration || 0,
     playbackId: videoEvent.activePlaybackId(_videoMode),
@@ -2340,10 +2343,8 @@ app.get("/admin/video/queue", (req, res) => {
 // Start an appropriately programmed neighborhood without imposing clock-based interruptions.
 app.post("/admin/video/dj", async (_req, res) => {
   const playlists = await fetchVideoPlaylists();
-  const preferred = playlists.filter(p => _videoPlaylistMode(p.title) === blockModeForNow());
-  const choices = preferred.length ? preferred : playlists;
-  if (!choices.length) return res.status(404).json({ ok: false, error: "no_video_playlists" });
-  const chosen = choices[Math.floor(Math.random() * choices.length)];
+  const chosen = videoProgramming.chooseVideoPlaylist(playlists);
+  if (!chosen) return res.status(404).json({ ok: false, error: "no_curated_video_neighborhoods" });
   const result = await enterVideoMode(chosen.ratingKey, { autoProgram: true });
   if (!result.ok) return res.status(409).json({ ok: false, error: result.reason });
   res.json(result);

@@ -332,6 +332,12 @@ test("curated video titles have stable programming families and stale Radio IDs 
       assert.equal(r.status, 200, title);
       assert.equal(body.mode, mode, title);
     }
+    const auto = await fetch(server.baseUrl + "/admin/video/dj", { method: "POST" });
+    assert.equal(auto.status, 200);
+    const queue = await (await fetch(server.baseUrl + "/admin/video/queue")).json();
+    assert.equal(queue.autoProgram, true);
+    assert.ok(curated.some(([key]) => key === queue.playlistKey), "Auto DJ uses a curated video playlist");
+    assert.ok(queue.daypart && queue.neighborhood);
   } finally {
     await server.stop();
     srv.closeAllConnections();

@@ -43,7 +43,7 @@ function renderNow() {
   $("title").textContent = media.title || (queue.active ? clip?.title : "Nothing playing") || "Nothing playing";
   $("artist").textContent = media.artist || "";
   $("album").textContent = video ? queue.title : radio ? media.album || "" : clip ? "Saved queue · " + queue.title : "";
-  $("status").textContent = queue.transitioning ? "Switching playback" : queue.active ? queue.paused ? "TV paused" : queue.progressFresh ? (queue.autoProgram ? "TV · Auto DJ" : "TV playing") : "TV · waiting for player" : radio ? "Radio playing" : queue.owner === "tv" ? "TV stopped" : "Radio";
+  $("status").textContent = queue.transitioning ? "Switching playback" : queue.active ? queue.paused ? "TV paused" : queue.progressFresh ? (queue.autoProgram ? ("TV · " + (queue.daypart || "Auto DJ")) : "TV playing") : "TV · waiting for player" : radio ? "Radio playing" : queue.owner === "tv" ? "TV stopped" : "Radio";
   const art = media.artUrl || "";
   if (art && art.startsWith("/")) { if ($("art").getAttribute("src") !== art) $("art").src = art; $("art").hidden = false; $("artFallback").hidden = true; }
   else { $("art").hidden = true; $("artFallback").hidden = false; }
@@ -70,7 +70,7 @@ async function command(path, body = {}) {
   if (busy) return;
   busy = true; renderNow(); message("");
   try { await api(path, body); }
-  catch (error) { message(error.message.replaceAll("_", " ")); }
+  catch (error) { message(error.message === "no_curated_video_neighborhoods" ? "No curated video playlists found in Plex." : error.message.replaceAll("_", " ")); }
   finally {
     busy = false;
     // A concurrent read might have started before this mutation.
