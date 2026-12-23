@@ -16,15 +16,19 @@ function source(title) {
   return { family, era: era < 100 ? era + 1900 : era };
 }
 
+function recordingMatches(track,record) {
+  const file = track.Media?.[0]?.Part?.[0]?.file || "";
+  return !!(record && file.endsWith("/" + record.path) &&
+    normalize(record.title) === normalize(track.title) && normalize(record.artist) === normalize(track.grandparentTitle));
+}
+
 function profile(track, pool, verified) {
   const key = String(track.ratingKey);
   let artist = normalize(track.originalTitle || track.grandparentTitle);
   const title = normalize(track.title);
   if (!/^\d+$/.test(key) || !title || track.type !== "track") return null;
-  const path = track.Media?.[0]?.Part?.[0]?.file || "";
   const record = verified.get(key);
-  const matches = record && path.endsWith("/" + record.path) &&
-    normalize(record.title) === title && normalize(record.artist) === normalize(track.grandparentTitle);
+  const matches = recordingMatches(track,record);
   const tags = matches ? record : {};
   if (!pool && matches && ["soul","rnb","rap","reggae"].includes(tags.family)) pool = {family:tags.family,era:Number(tags.era)||0};
   if (!pool || (!artist && !matches)) return null;
@@ -250,4 +254,4 @@ async function chooseRadio(options,pick) {
   return null;
 }
 
-module.exports = { source, profile, affinity, shortlist, choose, chooseRadio, radioProgram, radioLane };
+module.exports = { source, profile, affinity, shortlist, choose, chooseRadio, radioProgram, radioLane, recordingMatches, radioLanes:Object.keys(RADIO_LANES) };

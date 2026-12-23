@@ -1,7 +1,9 @@
 "use strict";
 
 const fs = require("node:fs");
-const { source, profile, chooseRadio, radioLane } = require("./track-dj");
+const path = require("node:path");
+const { createMusicIngest } = require("./music-ingest");
+const { source, profile, chooseRadio, radioLane, recordingMatches } = require("./track-dj");
 const { parseTimelineQueueContext, parseCurrentQueueContext } = require("./plex-queue");
 
 function readProfiles(filename) {
@@ -10,7 +12,7 @@ function readProfiles(filename) {
   return new Map(rows.map(row => [String(row.key),row]));
 }
 
-async function catalog(get, verified) {
+async function catalog(get, verified, { ingest, jobs = new Map() } = {}) {
   const playlists = (await get("/playlists")).Metadata || [];
   const songs = new Map();
   for (const list of playlists) {
@@ -28,7 +30,14 @@ async function catalog(get, verified) {
       if (visited.has(first)) throw Error("repeated_page");
       visited.add(first);
       for (const track of items) {
-        const song = profile(track,pool,verified);
+        let song;
+        const key = String(track.ratingKey);
+        if (ingest && !recordingMatches(track,verified.get(key))) {
+          const {record,job} = ingest.lookup(track,pool);
+          if (job) jobs.set(key,job);
+          if (record) song = profile(track,pool,new Map([[key,record]]));
+        }
+        song ||= profile(track,pool,verified);
         if (song) songs.set(song.key,song);
       }
       offset += items.length;
@@ -73,9 +82,13 @@ function cursor(queue, ctx) {
 
 }
 
-function createPlexDJ({ base, player, target, token, profiles, getRecords, pick, skipThreshold = 2, skipWindowMs = 600000, fetchImpl = fetch, clock = Date.now }) {
+function createPlexDJ({ base, player, target, token, profiles, getRecords, pick, skipThreshold = 2, skipWindowMs = 600000, fetchImpl = fetch, clock = Date.now, musicRoot = "/mnt/music/RSVP Radio", ingestFactory = createMusicIngest }) {
   const headers = { "X-Plex-Token":token, "X-Plex-Client-Identifier":"rsvp-radio" };
   const status = { state:"waiting", size:0, matched:0, method:"", refresh:"", skipThreshold, skipWindowMs };
+  const ingest = profiles && fs.existsSync(profiles) ? ingestFactory({
+    root:musicRoot, filename:path.join(path.dirname(profiles),"neighborhoods-auto.json"),pick,clock,
+  }) : null;
+  let loading = null, liveJobs = new Map();
   let songs = new Map(), history = [], current = "", queue = "", lane = "", clean = 0;
   let skipEvents = [], planned = null, write = null;
   let expires = 0, nextCheck = 0, busy = false, observed = "", epoch = 0;
@@ -99,6 +112,41 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
   const local = (path,params) => request(player,path,{
     ...params, commandID:clock(), "X-Plex-Target-Client-Identifier":target, "X-Plex-Client-Identifier":"rsvp-radio",
   });
+
+  function updateCatalogCounts() {
+    status.size = songs.size;
+    status.matched = [...songs.values()].filter(song => song.neighborhoods.length).length;
+    status.bpm = [...songs.values()].filter(song => song.bpm).length;
+  }
+
+  function refreshCatalog() {
+    if (loading) return loading;
+    if (clock() < expires) return Promise.resolve();
+    loading = (async () => {
+      try {
+        const jobs = new Map();
+        const loaded = await catalog(get,readProfiles(profiles),{ingest,jobs});
+        if (!loaded.size) throw Error("empty_catalog");
+        songs = loaded;
+        liveJobs = jobs;
+        updateCatalogCounts();
+        status.catalog = "ready";
+        expires = clock() + 30*60*1000;
+        if (ingest) ingest.enqueue([...jobs.values()],(job,row) => {
+          if (liveJobs.get(job.key)?.fingerprint !== job.fingerprint || !songs.has(job.key)) return;
+          const song = profile(job.track,job.pool,new Map([[job.key,row]]));
+          if (song) songs.set(job.key,song);
+          liveJobs.delete(job.key);
+          updateCatalogCounts();
+        });
+      } catch (error) {
+        status.catalog = songs.size ? "stale" : "unavailable";
+        expires = clock() + 60000;
+        if (!songs.size && error.message !== "empty_catalog") throw error;
+      }
+    })().finally(()=>{ loading = null; });
+    return loading;
+  }
 
   async function active(key) {
     const xml = await local("/player/timeline/poll",{wait:0});
@@ -161,26 +209,9 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
     if (await confirmWrite(before,key,valid)) return;
     if (!before.canInsert) return state("respecting_queue");
 
-    if (clock() >= expires) {
-      try {
-        const loaded = await catalog(get,readProfiles(profiles));
-        if (!loaded.size) {
-          if (!songs.size) return state("empty_catalog");
-          throw Error("empty_catalog");
-        }
-        songs = loaded;
-        status.size = songs.size;
-        status.matched = [...songs.values()].filter(song => song.neighborhoods.length).length;
-        status.bpm = [...songs.values()].filter(song => song.bpm).length;
-        status.catalog = "ready";
-        expires = clock() + 30*60*1000;
-      } catch (error) {
-        if (!songs.size) throw error;
-        status.catalog = "stale";
-        expires = clock() + 60000;
-      }
-    }
+    await refreshCatalog();
     if (!valid()) return;
+    if (!songs.size) return state("empty_catalog");
     const seed = songs.get(key);
     if (!seed) return state("unknown_seed");
     lane = radioLane(seed,lane);
@@ -228,6 +259,7 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
 
   function observe({ key, mode, manual = false, playing, allowed }) {
     status.mode = mode;
+    if (ingest && token && clock() >= expires) refreshCatalog().catch(()=>{});
     const signature = playing ? key + "/" + mode + "/" + manual : "";
     if (signature !== observed) {
       observed = signature;
@@ -256,7 +288,7 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
     },
     suspend() { epoch++; observed = ""; state("suspended"); },
     endSession() { epoch++; observed = ""; nextCheck = 0; resetSession(); state("waiting"); },
-    status:() => ({...status, lane, clean, skips:recentSkips().length, nextLane:planned?.lane || ""}),
+    status:() => ({...status, automatic:ingest?.status(), lane, clean, skips:recentSkips().length, nextLane:planned?.lane || ""}),
   };
 }
 

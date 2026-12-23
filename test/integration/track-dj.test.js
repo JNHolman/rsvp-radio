@@ -170,3 +170,37 @@ test("temporary catalog refresh failure preserves a usable known-good library", 
   assert.equal(state.puts.length,2);
   assert.equal(state.items.at(-1),1);
 });
+
+test("an idle catalog automatically ingests new playlist recordings without touching curated profiles", async t => {
+  const fs=require("node:fs"), os=require("node:os"), path=require("node:path");
+  const {createMusicIngest}=require("../../intelligence/music-ingest");
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"rsvp-idle-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const profiles=path.join(root,"neighborhoods.json");
+  const tracks=[1,2].map(n=>{
+    const file=path.join(root,"song"+n+".mp3");fs.writeFileSync(file,"fixture");
+    return {type:"track",ratingKey:String(n),title:"Song"+n,grandparentTitle:"Singer"+n,Media:[{Part:[{file}]}]};
+  });
+  const curated=[{key:"1",path:"song1.mp3",title:"Song1",artist:"Singer1",family:"rnb",era:2020,neighborhoods:["Slow Jams"],bpm:77}];
+  fs.writeFileSync(profiles,JSON.stringify(curated));
+  let now=Date.now(), count=1, analyzed=[];
+  const dj=createPlexDJ({base:"http://localhost",player:"http://localhost",target:"pi",token:"fixture",profiles,musicRoot:root,clock:()=>now,getRecords:()=>({}),
+    ingestFactory:options=>createMusicIngest({...options,inspect:async file=>{analyzed.push(path.basename(file));return{probed:true,tags:{rsvp_neighborhoods:"R&B Party / Uptempo"},bpm:100,bpmEvidence:"embedded audio BPM"};}}),
+    fetchImpl:async url=>{const route=new URL(url).pathname;
+      const body=route==="/playlists"?{Metadata:[{title:"2020sR&B",playlistType:"audio",ratingKey:"44",leafCount:count}]}:
+        route==="/playlists/44/items"?{Metadata:tracks.slice(0,count),totalSize:count}:null;
+      assert.ok(body,route);
+      return {ok:true,json:async()=>({MediaContainer:body})};
+    }});
+  const idle=()=>dj.observe({key:"",mode:"lounge",playing:false,allowed:()=>false});
+  async function until(predicate){ for(let i=0;i<100&&!predicate();i++)await delay(10);assert.ok(predicate()); }
+  idle();
+  await until(()=>dj.status().matched===1);
+  assert.deepEqual(analyzed,[]);
+  count=2;now+=31*60000;idle();
+  await until(()=>dj.status().matched===2 && dj.status().automatic.pending===0);
+  assert.equal(dj.status().bpm,2);
+  assert.deepEqual(analyzed,["song2.mp3"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(profiles,"utf8")),curated);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root,"neighborhoods-auto.json"),"utf8"))[0].key,"2");
+});

@@ -43,6 +43,11 @@ if ! python3 -c 'import numpy' >/dev/null 2>&1 || \
   sudo apt-get install -y python3-numpy pulseaudio-utils pipewire-alsa
 fi
 
+if ! command -v ffprobe >/dev/null || ! command -v aubio >/dev/null; then
+  sudo apt-get update
+  sudo apt-get install -y --no-install-recommends ffmpeg aubio-tools
+fi
+
 if [[ -f package-lock.json ]]; then
   npm ci --omit=dev --no-audit --no-fund
 else
