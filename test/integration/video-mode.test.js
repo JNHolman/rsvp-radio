@@ -9,7 +9,7 @@ const http   = require("node:http");
 const { startServer, makePublicDir } = require("../helpers/server-test-helper");
 function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
-function makeStub() {
+function makeStub(extraPlaylists = "") {
   const state = { plexampPlaying: false };
   const srv = http.createServer((req, res) => {
     const u = req.url || "";
@@ -37,7 +37,7 @@ function makeStub() {
         '<Playlist ratingKey="41" title="WRAP Videos" playlistType="video" smart="0"/>' +
         '<Playlist ratingKey="42" title="RAP Videos" playlistType="video" smart="0"/>' +
         '<Playlist ratingKey="36" title="All Music" playlistType="audio" smart="1"/>' +
-        '</MediaContainer>');
+        extraPlaylists + '</MediaContainer>');
     }
     if (u.includes("/player/playback/pause")) { res.writeHead(200); return res.end("ok"); }
     if (u.includes("/player/playback/play"))  { res.writeHead(200); return res.end("ok"); }
@@ -266,5 +266,39 @@ test("Radio-to-TV handoff waits for Plexamp pause to settle before arming Radio 
   } finally {
     await server.stop();
     await new Promise((r) => srv.close(r));
+  }
+});
+
+test("curated video titles have stable programming families and stale Radio IDs are visible", async () => {
+  const curated = [
+    ["51", "90s Hits", "lounge"],
+    ["52", "90s Slow Jams", "rnb"],
+    ["53", "2000s Hits", "lounge"],
+    ["54", "Cookout Hits", "lounge"],
+    ["55", "Game Night", "rap"],
+  ];
+  const { srv } = makeStub(curated.map(([key, title]) =>
+    '<Playlist ratingKey="' + key + '" title="' + title + '" playlistType="video"/>').join(""));
+  await new Promise(r => srv.listen(0, "127.0.0.1", r));
+  const base = "http://127.0.0.1:" + srv.address().port;
+  const server = await startServer({
+    PUBLIC_DIR: makePublicDir({ withAssets: true }), PLEX_BASE: base, PLEXAMP_BASE: base,
+    PLEXAMP_CLIENT_IDENTIFIER: "curated-tv", POLL_MS: "200",
+    PLAYLIST_LOFI: "36", PLAYLIST_LOUNGE: "999",
+  });
+  try {
+    await fetch(server.baseUrl + "/admin/video-playlists");
+    let snapshot = await (await fetch(server.baseUrl + "/state")).json();
+    assert.deepEqual(snapshot.configHealth.playlistAvailability.missing, ["lounge"]);
+    for (const [key, title, mode] of curated) {
+      const r = await fetch(server.baseUrl + "/admin/video/play/" + key, { method: "POST" });
+      const body = await r.json();
+      assert.equal(r.status, 200, title);
+      assert.equal(body.mode, mode, title);
+    }
+  } finally {
+    await server.stop();
+    srv.closeAllConnections();
+    await new Promise(r => srv.close(r));
   }
 });

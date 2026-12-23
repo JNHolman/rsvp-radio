@@ -182,3 +182,32 @@ test("Stop cancels a pending Radio return even if the kiosk replies later", asyn
     await new Promise(resolve => receiver.close(resolve));
   }
 });
+
+test("Stop leaves a usable Radio return without waking Plexamp until kiosk acknowledgement", async () => {
+  const {server:receiver,state} = fakeReceiver();
+  await new Promise(resolve => receiver.listen(0,"127.0.0.1",resolve));
+  const base = "http://127.0.0.1:" + receiver.address().port;
+  let rsvp;
+  try {
+    rsvp = await startServer({ PUBLIC_DIR:makePublicDir({withAssets:true}), PLEX_BASE:base, PLEXAMP_BASE:base,
+      PLEXAMP_CLIENT_IDENTIFIER:"pi", POLL_MS:"200" });
+    assert.equal((await post(rsvp.baseUrl,"/admin/video/play/41")).response.status,200);
+    assert.equal((await post(rsvp.baseUrl,"/admin/video/stop")).response.status,200);
+    await eventually(async () => {
+      const snapshot = await getState(rsvp.baseUrl);
+      return snapshot.owner === "tv" && snapshot.appState === "IDLE";
+    });
+    assert.equal(state.play,0);
+    const returned = await post(rsvp.baseUrl,"/admin/video/radio");
+    assert.equal(returned.response.status,202);
+    await delay(300);
+    assert.equal(state.play,0);
+    await post(rsvp.baseUrl,"/api/radio-ready",{handoffId:returned.body.handoffId});
+    await eventually(async () => (await getState(rsvp.baseUrl)).radioReturn === null);
+    assert.equal(state.play,1);
+  } finally {
+    if (rsvp) await rsvp.stop();
+    receiver.closeAllConnections();
+    await new Promise(resolve => receiver.close(resolve));
+  }
+});

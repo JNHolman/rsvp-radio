@@ -224,10 +224,10 @@ function deriveAppState(playerState, isVideo) {
   return "IDLE";
 }
 
-function _computeIntelligence(ratingKey, lastPlayPercent = null) {
+function _computeIntelligence(ratingKey, lastPlayPercent = null, tracker = skipTracker) {
   const base = { strikes: 0, softStrikes: 0, rating: 10, lastPlayPercent };
   if (!ratingKey) return base;
-  const entry = skipTracker.getStatus(ratingKey);
+  const entry = tracker.getStatus(ratingKey);
   if (!entry) return base;
   return {
     strikes:         entry.strikes || 0,
@@ -466,8 +466,9 @@ function _queuePlaylistSwitch(mode, reason) {
 function _knownBlendSourceMode(blend) {
   const fromKey = playlistCtl.playlistKeyForMode(blend.fromMode, cfg);
   const toKey   = playlistCtl.playlistKeyForMode(blend.toMode, cfg);
-  if (_lastCommandedPlaylist && _lastCommandedPlaylist === fromKey) return blend.fromMode;
-  if (_lastCommandedPlaylist && _lastCommandedPlaylist === toKey) return blend.toMode;
+  const sourceMatches = mode => (_laneMap[mode] || []).some(lane => lane.key === _lastCommandedPlaylist);
+  if (_lastCommandedPlaylist && (_lastCommandedPlaylist === fromKey || sourceMatches(blend.fromMode))) return blend.fromMode;
+  if (_lastCommandedPlaylist && (_lastCommandedPlaylist === toKey || sourceMatches(blend.toMode))) return blend.toMode;
   // On a restart we may not know what Plexamp's queue came from. Before the
   // boundary, old is the safest assumption; after it, new is the safest.
   return blend.offsetMin < 0 ? blend.fromMode : blend.toMode;
@@ -825,12 +826,13 @@ function _videoPlaylistMode(title) {
   const t = String(title || "").toLowerCase();
   if (/r&b|rnb|soul|quiet storm|slow jam|wind ?down|last call/.test(t)) return "rnb";
   if (/^\s*wrap(?:\s+videos?)?\s*$/.test(t)) return "lounge";
-  if (/rap|trap|hip ?hop|drill|club|party|twerk|bounce/.test(t))        return "rap";
-  if (/lounge|cocktail|dinner|daytime|pop|dance|edm|funk|house/.test(t)) return "lounge";
-  if (/lo-?fi|chill|jazz|ambient|study|focus/.test(t))                  return "lofi";
-  return blockModeForNow();
+  if (/rap|trap|hip[ -]?hop|drill|club|party|twerk|bounce|game[ -]?night/.test(t)) return "rap";
+  if (/lounge|cocktail|dinner|daytime|pop|dance|edm|funk|house|cookout|family reunion|throwback|(?:90s|2000s) (?:hits|essentials)/.test(t)) return "lounge";
+  if (/lo-?fi|chill|jazz|ambient|study|focus/.test(t)) return "lofi";
+  return "";
 }
 
+let _playlistAvailability = null;
 async function fetchVideoPlaylists() {
   try {
     const url = `${cfg.PLEX_BASE}/playlists?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}`;
@@ -838,14 +840,25 @@ async function fetchVideoPlaylists() {
     if (!r.ok) return [];
     const xml = await r.text();
     const out = [];
+    const audioKeys = new Set();
     const re = /<Playlist\b([^>]*?)\/?>/gi;
     let m;
     while ((m = re.exec(xml)) !== null) {
       const attrs = m[1];
-      if (!/playlistType="video"/i.test(attrs)) continue;
       const keyM   = /ratingKey="(\d+)"/i.exec(attrs);
       const titleM = /\btitle="([^"]*)"/i.exec(attrs);
-      if (keyM) out.push({ ratingKey: keyM[1], title: titleM ? _xmlDecodeAttr(titleM[1]) : keyM[1] });
+      if (!keyM) continue;
+      if (/playlistType="audio"/i.test(attrs)) audioKeys.add(keyM[1]);
+      if (/playlistType="video"/i.test(attrs)) out.push({ ratingKey: keyM[1], title: titleM ? _xmlDecodeAttr(titleM[1]) : keyM[1] });
+    }
+    if (/<MediaContainer\b/i.test(xml)) {
+      _playlistAvailability = {
+        checkedAt: Date.now(),
+        missing: ["lofi", "lounge", "rap", "rnb"].filter(mode => {
+          const key = playlistCtl.playlistKeyForMode(mode, cfg);
+          return !!key && !audioKeys.has(String(key));
+        }),
+      };
     }
     return out;
   } catch (e) {
@@ -981,7 +994,8 @@ async function _resumePlexampConfirmed({ fallbackIssued = false, markFallback = 
 
 function _requestRadioReturn(recoveringPause = false) {
   if (_radioReturn) return _radioReturn;
-  if (_resumeInFlight || (!_videoMode.active && !recoveringPause)) return null;
+  if (_resumeInFlight || (!recoveringPause &&
+      (_videoTransitionInFlight || (!_videoMode.active && _roomOwner !== "tv")))) return null;
 
   _radioReturn = {
     id: String(videoEvent.nextVideoStart(_videoMode.startedAt)),
@@ -1046,8 +1060,8 @@ async function enterVideoMode(playlistKey, {
   if (!clips.length) return { ok: false, reason: "empty_or_unreadable_playlist" };
   const title = playlists.find(p => p.ratingKey === String(playlistKey))?.title || String(playlistKey);
 
-  const playlistMode = _videoPlaylistMode(title);
   const roomMode = _isManualActive() ? _manualMode.mode : blockModeForNow();
+  const playlistMode = _videoPlaylistMode(title) || (manualOverride ? roomMode : "");
   const activeBlend = (!_isManualActive() && _automation.enabled)
     ? timeblocks.getMusicBlendState(new Date())
     : null;
@@ -1101,6 +1115,7 @@ async function enterVideoMode(playlistKey, {
   _pendingPlaylistSwitch = null;
   _musicBlendSession = null;
   _steering.cancelPending();
+  _prevPollTrack = null;
 
   const savedIndex = preservePosition ? _videoPlaylistResumeIndex.get(String(playlistKey)) : undefined;
   const startIndex = Number.isInteger(savedIndex) && savedIndex >= 0 && savedIndex < clips.length ? savedIndex : 0;
@@ -1375,7 +1390,7 @@ async function _videoModeState({ bass, energy }) {
       manualExpiresAt: manualVideoActive ? (Number(_videoMode.manualUntil) || 0) : 0,
     },
     video:        { phase: paused ? "paused" : "playing" },
-    intelligence: { strikes: 0, softStrikes: 0, rating: 10, lastPlayPercent: null },
+    intelligence: _computeIntelligence(ratingKey, null, videoSkipTracker),
     plexamp:      { pausedByRsvpVideo: _plexampPausedByRsvp },
     music: {
       desiredPlaylist:       "",
@@ -1396,19 +1411,9 @@ async function _videoModeState({ bass, energy }) {
   };
 }
 
-// ============================================================================
-// Now-playing card fallback for cached Plexamp playback
-// ----------------------------------------------------------------------------
-// When Plexamp plays library content that was loaded from its own cache, Plex
-// /status/sessions can report size=0 -- the server is blind to it, so the card
-// vanishes even though music is playing. Plexamp's OWN timeline on :32500 still
-// reports the track. So when sessions look empty, we consult the timeline and,
-// if it is genuinely playing, fetch the track metadata and build the card from
-// it. This is display-only: it does NOT drive skip-tracking (that stays on the
-// real-session path) so there is no risk of double-counting.
-// ============================================================================
+// Cached playback uses the same programming and reputation logic as Plex sessions.
 async function _plexampTimelineState() {
-  const empty = { playing: false, ratingKey: "", viewOffsetMs: 0, durationMs: 0 };
+  const empty = { playerState: "unknown", ratingKey: "", viewOffsetMs: 0, durationMs: 0 };
   if (!PLEXAMP_PI_ID) return empty;
   try {
     const url = `${PLEXAMP_BASE}/player/timeline/poll?wait=0&commandID=${Date.now()}`
@@ -1418,11 +1423,11 @@ async function _plexampTimelineState() {
     if (!r.ok) return empty;
     const xml = await r.text();
     const tl = xml.match(/<Timeline\b[^>]*\btype="music"[^>]*>/i);
-    if (!tl) return empty;
+    if (!tl) return /<MediaContainer\b/i.test(xml) ? { ...empty, playerState: "stopped" } : empty;
     const seg = tl[0];
     const get = (re) => { const m = re.exec(seg); return m ? m[1] : ""; };
     return {
-      playing:      get(/\bstate="([^"]+)"/i) === "playing",
+      playerState:  get(/\bstate="([^"]+)"/i).toLowerCase() || "unknown",
       ratingKey:    get(/\bratingKey="(\d+)"/i),
       viewOffsetMs: parseInt(get(/\btime="(\d+)"/i) || "0", 10) || 0,
       durationMs:   parseInt(get(/\bduration="(\d+)"/i) || "0", 10) || 0,
@@ -1452,47 +1457,8 @@ async function _fetchTrackMeta(ratingKey) {
   } catch { return null; }
 }
 
-function _plexampFallbackState({ bass, energy, meta, tl }) {
-  const timeBlockMode = blockModeForNow();
-  let modeCurrent = timeBlockMode, modeSource = "timeblock", manualExpiresAt = 0;
-  if (_isManualActive()) {
-    modeCurrent = _manualMode.mode; modeSource = "manual"; manualExpiresAt = _manualMode.expiresAt;
-  }
-  const plexArt = buildPlexArtUrl(meta.thumb);
-  const desired = trackDJ ? "" : playlistCtl.playlistKeyForMode(modeCurrent, cfg);
-  return {
-    appState: deriveAppState("playing", false),
-    media: {
-      type:         "audio",
-      playerState:  "playing",
-      title:        meta.title,
-      artist:       meta.artist,
-      album:        meta.album,
-      ratingKey:    meta.ratingKey,
-      artUrl:       plexArt ? `/art?url=${encodeURIComponent(plexArt)}` : "",
-      mediaUrl:     "",
-      viewOffsetMs: tl.viewOffsetMs || 0,
-      durationMs:   tl.durationMs || meta.duration || 0,
-    },
-    mode:         { current: modeCurrent, source: modeSource, manualExpiresAt },
-    video:        { phase: "none" },
-    intelligence: _computeIntelligence(meta.ratingKey, null),
-    plexamp:      { pausedByRsvpVideo: _plexampPausedByRsvp },
-    music: {
-      desiredPlaylist:       desired,
-      lastCommandedPlaylist: _lastCommandedPlaylist,
-      commandAligned:        !desired || desired === _lastCommandedPlaylist,
-    },
-    steering:     _steering.snapshot(),
-    automation:   { ..._automation },
-    features:     { bass, energy },
-    updatedAt:    Date.now(),
-    error:        "",
-    plexampFallback: true,
-  };
-}
-
 // ── Skip detection state ──────────────────────────────────────────────────────
+let _cachedTrackMeta = null;
 let _prevPollTrack = null; // { ratingKey, title, artist, scrobbled, isVideo }
 let _pollInFlight  = false;
 
@@ -1645,28 +1611,38 @@ async function pollSessions() {
       return;
     }
 
-    const t = parseSessions(await r.text());
+    let t = parseSessions(await r.text());
+    let plexampFallback = false;
     if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
 
     if (!t || (!t.title && !t.thumb && !t.artist && !t.album)) {
-      // Cached-playback card fallback: sessions look empty, but Plexamp may be
-      // playing from its own cache. Consult the :32500 timeline; if it is truly
-      // playing, build the card from track metadata so it does not vanish.
-      if (!_videoMode.active) {
-        const tl = await _plexampTimelineState();
-        if (tl.playing && tl.ratingKey) {
-          const meta = await _fetchTrackMeta(tl.ratingKey);
-          if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
-          if (meta) {
-            _maybeRecordStopSkip();          // settle any pending real-session skip
-            _prevPollTrack = null;           // fallback path does not skip-track
-            _currentVideoPath = "";
-            if (_wasVideoMode) { _wasVideoMode = false; _bumpVideoHandoffToken(); }
-            lastState = _plexampFallbackState({ bass, energy, meta, tl });
-            return;
-          }
+      t = null;
+      const tl = await _plexampTimelineState();
+      if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
+      if (["playing", "paused"].includes(tl.playerState) && tl.ratingKey) {
+        const cached = _cachedTrackMeta?.ratingKey === tl.ratingKey ? _cachedTrackMeta : null;
+        const meta = cached || await _fetchTrackMeta(tl.ratingKey);
+        if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
+        if (meta) {
+          _cachedTrackMeta = meta;
+          t = { ...meta, isVideo: false, playerState: tl.playerState,
+            viewOffsetMs: tl.viewOffsetMs, durationMs: tl.durationMs || meta.duration || 0 };
+          plexampFallback = true;
+        } else {
+          // An active receiver with missing metadata is not a stop.
+          _prevPollTrack = null;
+          lastState = _idleState({ bass, energy, error: "plexamp_metadata_unavailable" });
+          return;
         }
+      } else if (lastState.plexampFallback && tl.playerState !== "stopped") {
+        // Never penalize a cached track on a receiver outage or buffering.
+        _prevPollTrack = null;
+        lastState = _idleState({ bass, energy, error: "plexamp_state_unavailable" });
+        return;
       }
+    }
+
+    if (!t) {
       // Genuine stop — record skip-on-stop before clearing prev track.
       if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
       _maybeRecordStopSkip();
@@ -1689,6 +1665,7 @@ async function pollSessions() {
       if (_pendingPlaylistSwitch) {
         console.log(`[playlist] dropping pending ${_pendingPlaylistSwitch.mode} switch — playback stopped (no autoplay)`);
         _pendingPlaylistSwitch = null;
+        _firstStartAligned = false;
       }
       // First-start alignment is handled in the playing branch only.
       // Idle = stay idle. Plexamp is user-controlled; we never wake it up.
@@ -1723,7 +1700,11 @@ async function pollSessions() {
       _suppressedVideoRatingKey = "";
     }
 
-    if (!t.isVideo && (t.playerState === "playing" || t.playerState === "paused")) _roomOwner = "radio";
+    if (!t.isVideo && t.playerState === "playing") _roomOwner = "radio";
+    if (_roomOwner === "tv" && !t.isVideo) {
+      lastState = _idleState({ bass, energy, error: "" });
+      return;
+    }
 
     const plexArt = buildPlexArtUrl(t.thumb);
 
@@ -1924,6 +1905,7 @@ async function pollSessions() {
     lastState = {
       appState,
       owner:        _roomOwner,
+      ...(plexampFallback ? { plexampFallback: true } : {}),
       media: {
         type:         isVideo ? "video" : "audio",
         playerState:  t.playerState,
@@ -2164,6 +2146,7 @@ app.get("/state",  (_req, res) => {
         rap:  !!cfg.PLAYLIST_RAP,
         rnb:  !!cfg.PLAYLIST_RNB,
       },
+      playlistAvailability: _playlistAvailability,
       steeringLanes: _steering.snapshot().lanesPerMode,
       ai: {
         model: cfg.ANTHROPIC_MODEL,
@@ -2418,6 +2401,7 @@ app.post("/admin/video/stop", async (_req, res) => {
 });
 
 app.post("/admin/video/next", async (_req, res) => {
+  if (_videoAdvanceInFlight || _videoTransitionInFlight) return res.status(409).json({ ok: false, error: "video_busy" });
   if (!_videoMode.active) return res.status(400).json({ ok: false, error: "video_not_active" });
   await advanceVideoMode({ skipped: true });
   try { await pollSessions(); } catch (_) {}
@@ -2426,6 +2410,7 @@ app.post("/admin/video/next", async (_req, res) => {
 });
 
 app.post("/admin/video/prev", async (_req, res) => {
+  if (_videoAdvanceInFlight || _videoTransitionInFlight) return res.status(409).json({ ok: false, error: "video_busy" });
   if (!_videoMode.active) return res.status(400).json({ ok: false, error: "video_not_active" });
   prevVideoMode();
   try { await pollSessions(); } catch (_) {}

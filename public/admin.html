@@ -34,6 +34,24 @@
       </div>
     </section>
 
+    <!-- VIDEO (admin-triggered, Pi-local) -->
+    <section class="card controls videoCard" id="tv">
+      <h2 class="cardTitle">RSVP TV</h2>
+      <div class="row" id="videoPlaylists">
+        <span class="empty">Loading video playlists…</span>
+      </div>
+
+      <div class="videoTransport disabled" id="videoTransport">
+        <button class="vbtn"      data-action="video-prev"  title="Previous clip">⏮</button>
+        <button class="vbtn play"  data-action="video-pause" data-paused="0" title="Pause / resume">Pause ⏸</button>
+        <button class="vbtn"      data-action="video-next"  title="Next clip">⏭</button>
+        <button class="vbtn" data-action="video-radio" title="Return to Radio">Radio ▶</button>
+        <button class="vbtn stop" data-action="video-stop"  title="Stop video">Stop ⏹</button>
+      </div>
+
+      <div id="videoResult" class="actionResult">Idle (music mode)</div>
+    </section>
+
     <!-- QUICK CONTROLS -->
     <section class="card controls">
       <h2>Programming</h2>
@@ -64,24 +82,6 @@
       </div>
 
       <div id="actionResult" class="actionResult">Ready.</div>
-    </section>
-
-    <!-- VIDEO (admin-triggered, Pi-local) -->
-    <section class="card controls videoCard">
-      <h2 class="cardTitle">RSVP TV</h2>
-      <div class="row" id="videoPlaylists">
-        <span class="empty">Loading video playlists…</span>
-      </div>
-
-      <div class="videoTransport disabled" id="videoTransport">
-        <button class="vbtn"      data-action="video-prev"  title="Previous clip">⏮</button>
-        <button class="vbtn play"  data-action="video-pause" data-paused="0" title="Pause / resume">Pause ⏸</button>
-        <button class="vbtn"      data-action="video-next"  title="Next clip">⏭</button>
-        <button class="vbtn" data-action="video-radio" title="Return to Radio">Radio ▶</button>
-        <button class="vbtn stop" data-action="video-stop"  title="Stop video">Stop ⏹</button>
-      </div>
-
-      <div id="videoResult" class="actionResult">Idle (music mode)</div>
     </section>
 
     <style>
@@ -156,6 +156,10 @@
 
         <h2>Music — playlist alignment</h2>
         <div class="kv">
+          <div class="k">Track DJ status</div>        <div class="v" id="kDJState">—</div>
+          <div class="k">Track DJ daypart</div>       <div class="v" id="kDJMode">—</div>
+          <div class="k">Matched profiles</div>      <div class="v" id="kDJProfiles">—</div>
+          <div class="k">Consecutive skips</div>     <div class="v" id="kDJSkips">—</div>
           <div class="k">Desired playlist</div>       <div class="v" id="kDesiredPlaylist">—</div>
           <div class="k">Last commanded</div>         <div class="v" id="kCommandedPlaylist">—</div>
           <div class="k">Last command aligned</div>   <div class="v" id="kAligned">—</div>
@@ -184,6 +188,6 @@
 
   <script src="/runtime-config.js"></script>
   <script src="/app/constants.js"></script>
-  <script src="/app/admin.js?v=playback-instance-2"></script>
+  <script src="/app/admin.js?v=remote-controls-3"></script>
 </body>
 </html>

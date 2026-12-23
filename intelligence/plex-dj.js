@@ -146,6 +146,7 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
   }
 
   function observe({ key, mode, playing, allowed }) {
+    status.mode = mode;
     const signature = playing ? key + "/" + mode : "";
     if (signature !== observed) {
       observed = signature;

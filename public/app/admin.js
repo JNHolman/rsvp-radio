@@ -1,5 +1,8 @@
 /** RSVP Radio / TV admin console. The server remains the only automation authority. */
 const $ = (id) => document.getElementById(id);
+let remoteBusy = false;
+let remoteError = "";
+let remoteState = null;
 
 async function api(path, opts = {}) {
   const r = await fetch(path, { cache: "no-store", ...opts });
@@ -62,7 +65,14 @@ function setConfigBanner(state) {
     .map(([mode]) => modeLabel(mode));
   const messages = [];
   if (health.plexTokenSet === false) messages.push("Plex token is not configured.");
-  if (missingPlaylists.length) messages.push(`Missing music playlist IDs: ${missingPlaylists.join(", ")}.`);
+  if (!state.trackDJ && missingPlaylists.length) messages.push(`Missing music playlist IDs: ${missingPlaylists.join(", ")}.`);
+  if (!state.trackDJ && health.playlistAvailability?.missing?.length &&
+      Date.now() - health.playlistAvailability.checkedAt < 60000) {
+    messages.push("Configured playlists not found in Plex: " + health.playlistAvailability.missing.map(modeLabel).join(", ") + ".");
+  }
+  if (state.trackDJ && state.trackDJ.size > 0 && !state.trackDJ.matched) {
+    messages.push("Radio DJ: no tracks matched verified neighborhood profiles.");
+  }
   if (!messages.length) {
     banner.hidden = true;
     banner.textContent = "";
@@ -77,8 +87,18 @@ function setVideoTransport(state) {
   if (!transport) return;
   const active = state.video?.phase === "playing" || state.video?.phase === "paused";
   const paused = state.video?.phase === "paused";
-  transport.classList.toggle("disabled", !active);
-  for (const button of transport.querySelectorAll("button")) button.disabled = !active;
+  const radioAvailable = state.owner === "tv" && !state.radioReturn;
+  const stopAvailable = active || !!state.radioReturn;
+  transport.classList.toggle("disabled", !active && !radioAvailable && !stopAvailable);
+  for (const button of transport.querySelectorAll("button")) {
+    const action = button.dataset.action;
+    const enabled = action === "video-radio" ? radioAvailable :
+      action === "video-stop" ? stopAvailable : active && !state.radioReturn;
+    button.disabled = remoteBusy || !enabled;
+  }
+  for (const button of $("videoPlaylists")?.querySelectorAll("button") || []) {
+    button.disabled = remoteBusy || !!state.radioReturn;
+  }
 
   const pause = transport.querySelector('[data-action="video-pause"]');
   if (pause) {
@@ -90,6 +110,17 @@ function setVideoTransport(state) {
   const vm = state.videoMode;
   const label = $("videoResult");
   if (!label) return;
+  if (remoteBusy) {
+    label.textContent = "Sending command…";
+    label.classList.remove("bad", "good");
+    return;
+  }
+  if (remoteError) {
+    label.textContent = remoteError;
+    label.classList.add("bad");
+    label.classList.remove("good");
+    return;
+  }
   if (state.radioReturn) {
     label.textContent = state.radioReturn.error ? `Returning to Radio · ${state.radioReturn.error}` : state.radioReturn.kioskConfirmed ? "Starting Radio…" : "Waiting for TV to stop…";
     label.classList.toggle("bad", !!state.radioReturn.error);
@@ -124,6 +155,7 @@ function setStatusPill(state) {
 async function refreshState() {
   try {
     const s = await api("/state");
+    remoteState = s;
     setStatusPill(s);
     setConfigBanner(s);
     setVideoTransport(s);
@@ -154,6 +186,10 @@ async function refreshState() {
       kSoftStrikes: s.intelligence?.softStrikes,
       kRating: s.intelligence?.rating,
       kLastPlayPct: s.intelligence?.lastPlayPercent == null ? "—" : fmtPercent(s.intelligence.lastPlayPercent),
+      kDJState: s.trackDJ?.state,
+      kDJMode: s.trackDJ?.mode,
+      kDJProfiles: s.trackDJ ? s.trackDJ.matched + "/" + s.trackDJ.size : "—",
+      kDJSkips: s.trackDJ?.skips ?? s.steering?.consecutiveSkips,
       kDesiredPlaylist: s.music?.desiredPlaylist,
       kCommandedPlaylist: s.music?.lastCommandedPlaylist,
       kAligned: s.music?.commandAligned === true ? "YES" : s.music?.commandAligned === false ? "NO" : "—",
@@ -163,6 +199,10 @@ async function refreshState() {
       if (el) el.textContent = value === "" || value == null ? "—" : String(value);
     }
   } catch (err) {
+    remoteState = null;
+    for (const button of document.querySelectorAll("#videoTransport button, #videoPlaylists button")) button.disabled = true;
+    const label = $("videoResult");
+    if (label) label.textContent = "RSVP unavailable";
     const pill = $("statusPill");
     if (pill) {
       pill.textContent = "OFFLINE";
@@ -184,6 +224,7 @@ async function refreshVideos() {
       if (data.active?.playlistKey === playlist.ratingKey) button.classList.add("primary");
       button.textContent = playlist.title;
       button.dataset.videoPlaylist = playlist.ratingKey;
+      button.disabled = remoteBusy || !remoteState || !!remoteState.radioReturn;
       host.appendChild(button);
     }
     if (!host.children.length) {
@@ -282,7 +323,14 @@ async function refreshInsights() {
 
 document.addEventListener("click", async (event) => {
   const button = event.target.closest("button");
-  if (!button || button.id === "detailsToggle") return;
+  if (!button || button.disabled || button.id === "detailsToggle") return;
+  const videoCommand = !!button.dataset.videoPlaylist || (button.dataset.action || "").startsWith("video-");
+  if (videoCommand) {
+    if (remoteBusy || !remoteState) return;
+    remoteBusy = true;
+    remoteError = "";
+    setVideoTransport(remoteState);
+  }
   try {
     if (button.dataset.programMode) {
       await post(`/mode/${button.dataset.programMode}`);
@@ -290,7 +338,7 @@ document.addEventListener("click", async (event) => {
       await post(`/admin/lights/mode/${button.dataset.mode}`);
     } else if (button.dataset.videoPlaylist) {
       await post(`/admin/video/play/${button.dataset.videoPlaylist}`);
-      result("RSVP TV started", false, "videoResult");
+      // Playback status is determined by the next state snapshot.
     } else {
       const action = button.dataset.action;
       const routes = {
@@ -320,7 +368,13 @@ document.addEventListener("click", async (event) => {
     result("OK");
     await Promise.all([refreshState(), refreshVideos(), refreshInsights()]);
   } catch (err) {
-    result(err.message, true);
+    if (videoCommand) remoteError = err.message;
+    else result(err.message, true);
+  } finally {
+    if (videoCommand) {
+      remoteBusy = false;
+      if (remoteState) setVideoTransport(remoteState);
+    }
   }
 });
 
