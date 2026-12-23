@@ -4,12 +4,12 @@
 // compatibility mode is only used by the existing manual mode controls.
 const NEIGHBORHOODS = [
   ["Lounge", "smooth", "lounge", ["Lounge"]],
-  ["Grown & Smooth", "smooth", "lounge", ["Grown and Smooth", "Grown and Smooth R&B"]],
+  ["Grown & Smooth", "smooth", "lounge", ["Grown and Smooth", "Grown and Smooth R&B", "80s R&B Essentials"]],
   ["Soul Sessions", "smooth", "rnb", ["Soul Sessions"]],
-  ["R&B Day Party", "day", "rnb", ["R&B Day Party", "R&B Brunch"]],
+  ["R&B Day Party", "day", "rnb", ["R&B Day Party", "R&B Brunch", "New R&B"]],
   ["Cookout Hits", "day", "lounge", ["Cookout", "Cookout Hits", "Cookout / Family Reunion", "Family Reunion"]],
-  ["90s Hits", "nostalgia", "lounge", ["90s Hits", "90s Essentials"]],
-  ["2000s Hits", "nostalgia", "lounge", ["2000s Hits", "2000s Essentials"]],
+  ["90s Hits", "nostalgia", "lounge", ["90s Hits", "90s Essentials", "90s R&B Essentials"]],
+  ["2000s Hits", "nostalgia", "lounge", ["2000s Hits", "2000s Essentials", "2000s R&B Essentials"]],
   ["Throwback Hits", "nostalgia", "lounge", ["Throwback Hits", "Throwbacks"]],
   ["Funk / Disco", "day", "lounge", ["Funk", "Disco", "Funk / Disco", "Funk / Disco / Boogie"]],
   ["Golden Age Hip-Hop", "nostalgia", "rap", ["Golden Age Hip-Hop"]],
