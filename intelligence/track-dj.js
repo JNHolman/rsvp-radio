@@ -26,6 +26,7 @@ function profile(track, pool, verified) {
   const matches = record && path.endsWith("/" + record.path) &&
     normalize(record.title) === title && normalize(record.artist) === normalize(track.grandparentTitle);
   const tags = matches ? record : {};
+  const bpm = Number(tags.bpm);
   return {
     key, artist, title, family:pool.family, era:pool.era,
     genre:labels(track.Genre).filter(g => !["other","music","unknown"].includes(g)),
@@ -33,6 +34,7 @@ function profile(track, pool, verified) {
     neighborhoods:(tags.neighborhoods || []).map(normalize),
     groove:[...new Set(words(tags.groove))],
     energy:Number(tags.energy) || 0,
+    bpm:bpm >= 40 && bpm <= 240 ? bpm : 0,
     rating:Number(track.userRating) || 0,
   };
 }
@@ -54,6 +56,13 @@ function daypartFit(song, mode, hour) {
   }
 }
 
+function tempoFit(a,b) {
+  if (!(a >= 40 && a <= 240 && b >= 40 && b <= 240)) return 0;
+  const ratio = Math.max(a,b) / Math.min(a,b);
+  const gap = Math.min(ratio - 1, Math.max(ratio / 2, 2 / ratio) - 1);
+  return Math.max(-4, 4 - 32 * gap);
+}
+
 function affinity(a,b) {
   const shared = overlap(a.neighborhoods,b.neighborhoods);
   const specific = a.neighborhoods.some(n => n !== "throwback hits" && b.neighborhoods.includes(n));
@@ -67,7 +76,7 @@ function affinity(a,b) {
   if (!same && !specific && !(groove && (genres || mood))) return null;
   if (a.neighborhoods.length && b.neighborhoods.length && !specific && !groove && !mood) return null;
   return 3 * Number(same) + 6 * Number(specific) + Math.min(2,shared) +
-    3 * Number(genres) + 2 * Math.min(2,groove) + mood - 2 * jump - 2 * gap;
+    3 * Number(genres) + 2 * Math.min(2,groove) + mood - 2 * jump - 2 * gap + tempoFit(a.bpm,b.bpm);
 }
 
 function shortlist({ songs, current, history, mode, hour, records, skips, random = Math.random,

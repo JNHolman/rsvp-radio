@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { source, profile, shortlist, choose } = require("../../intelligence/track-dj");
+const { source, profile, affinity, shortlist, choose } = require("../../intelligence/track-dj");
 const { cursor, catalog } = require("../../intelligence/plex-dj");
 const { buildClaudePickFn } = require("../../intelligence/lane-steering");
 
@@ -22,6 +22,22 @@ test("an evening boundary cannot displace a funk seed, but an explicit rap choic
   const rap = run.songs[2];
   const next = shortlist({...run, current:rap, songs:[...run.songs,{...rap,artist:"other",key:"9"}]});
   assert.deepEqual(next.map(row => row.song.key),["9"]);
+});
+
+test("tempo ranks compatible recordings and treats half/double time alike", () => {
+  const seed = song("1",{bpm:75});
+  const close = song("2",{bpm:77});
+  const double = song("3",{bpm:150});
+  const distant = song("4",{bpm:110});
+  const unknown = song("5");
+  assert.equal(affinity(seed,double),affinity(seed,song("6",{bpm:75})));
+  assert.ok(affinity(seed,close)>affinity(seed,unknown));
+  assert.ok(affinity(seed,unknown)>affinity(seed,distant));
+  assert.equal(affinity(seed,distant),affinity(distant,seed));
+  assert.equal(affinity({...seed,bpm:0},close),affinity({...seed,bpm:0},unknown));
+  assert.equal(affinity(seed,song("7",{bpm:75,energy:5})),null);
+  assert.deepEqual(shortlist({...run,current:seed,songs:[distant,unknown,close,double]}).map(x=>x.song.key),["3","2","5"]);
+  assert.equal(shortlist({...run,current:seed,songs:[unknown]})[0].song.key,"5");
 });
 
 test("recent artists, repeats and benched tracks stay out of rotation", () => {
@@ -56,8 +72,14 @@ test("skip steering uses only a compatible anonymous shortlist and falls back on
 
 test("only verified metadata matching the exact recording is applied", () => {
   const live = {ratingKey:"8",type:"track",title:"A",grandparentTitle:"B",Media:[{Part:[{file:"/mnt/music/RSVP Radio/80s/test.mp3"}]}]};
-  const data = new Map([["8",{title:"A",artist:"B",path:"80s/test.mp3",energy:4,neighborhoods:["Lounge","Game Night"]}]]);
+  const data = new Map([["8",{title:"A",artist:"B",path:"80s/test.mp3",energy:4,bpm:96,neighborhoods:["Lounge","Game Night"]}]]);
   assert.equal(profile(live,source("80s R&B"),data).neighborhoods.length,2);
+  assert.equal(profile(live,source("80s R&B"),data).bpm,96);
+  assert.equal(profile({...live,title:"A (live)"},source("80s R&B"),data).bpm,0);
+  assert.equal(profile({...live,Media:[]},source("80s R&B"),data).bpm,0);
+  for (const bpm of [null,NaN,0,400,-90]) {
+    assert.equal(profile(live,source("80s R&B"),new Map([["8",{...data.get("8"),bpm}]])).bpm,0);
+  }
   assert.equal(profile({...live,title:"A (live)"},source("80s R&B"),data).energy,0);
   assert.equal(profile({...live,Media:[]},source("80s R&B"),data).energy,0);
   assert.equal(source("2020s Hip Hip").family,"rap");
