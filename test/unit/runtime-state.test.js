@@ -124,3 +124,18 @@ test("steering evidence survives runtime reload without restoring session-only f
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("stopped TV retains its queue without restarting it, including during a Radio handoff", () => {
+  const videoMode = { active: false, playlistKey: "41", clips: [{ ratingKey: "201", title: "Clip", manual: true }],
+    index: 0, positionMs: 12000, durationMs: 60000, repeat: "one", shuffle: true, adaptive: false };
+  const stopped = normalize({ roomOwner: "tv", videoMode });
+  assert.equal(stopped.roomOwner, "tv");
+  assert.equal(stopped.videoMode.active, false);
+  assert.equal(stopped.videoMode.positionMs, 12000);
+  assert.equal(stopped.videoMode.clips[0].manual, true);
+  const returning = normalize({ roomOwner: "radio", videoMode, radioReturn: { id: "12345" } });
+  assert.equal(returning.roomOwner, "radio");
+  assert.equal(returning.radioReturn.id, "12345");
+  assert.equal(returning.videoMode.active, false);
+});

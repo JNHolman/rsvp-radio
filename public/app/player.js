@@ -118,6 +118,42 @@ function _setSurface(isVideo) {
   document.title = isVideo ? "RSVP TV" : "RSVP Radio";
 }
 
+// Report the actual kiosk video element, not a wall-clock estimate.
+let _transportPlaybackId = "";
+let _transportSeekId = "";
+let _transportRestored = false;
+async function _syncVideoTransport(media) {
+  const video = document.getElementById("musicVideo");
+  if (!video || !media.playbackId || !video.readyState || !Number.isFinite(video.duration) ||
+      video.duration <= 0 || video.getAttribute("src") !== media.mediaUrl) return;
+  if (_transportPlaybackId !== media.playbackId) {
+    _transportPlaybackId = media.playbackId;
+    _transportSeekId = "";
+    _transportRestored = false;
+  }
+  const seek = media.seek;
+  if (seek && seek.id !== _transportSeekId) {
+    video.currentTime = Math.min(video.duration, seek.positionMs / 1000);
+    _transportSeekId = seek.id;
+    _transportRestored = true;
+  } else if (!_transportRestored) {
+    if (media.viewOffsetMs > 0) video.currentTime = Math.min(video.duration, media.viewOffsetMs / 1000);
+    _transportRestored = true;
+  }
+  if (video.seeking) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), POLL_TIMEOUT);
+  try {
+    await fetch("/api/video-progress", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ratingKey: media.ratingKey, playbackId: media.playbackId, seekId: _transportSeekId,
+        positionMs: Math.round(video.currentTime * 1000), durationMs: Math.round(video.duration * 1000),
+      }), signal: controller.signal,
+    });
+  } catch (_) {} finally { clearTimeout(timer); }
+}
+
 // ── Poll ──────────────────────────────────────────────────────────────────────
 
 async function poll() {
@@ -252,6 +288,7 @@ async function poll() {
       return;
     }
 
+    if (isVideo && mediaUrl) await _syncVideoTransport(media);
     _showCard(true);
 
     // Metadata — write only on change

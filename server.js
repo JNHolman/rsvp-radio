@@ -35,7 +35,7 @@ const plexSync    = require("./intelligence/plex-sync");
 const session     = require("./intelligence/session");
 const playlistCtl = require("./intelligence/playlist-controller");
 const blendPolicy = require("./intelligence/blend-policy");
-const videoBlendPolicy = require("./intelligence/video-blend-policy");
+
 const videoRecovery = require("./intelligence/video-recovery");
 const videoEvent = require("./intelligence/video-event");
 const automationPolicy = require("./intelligence/automation-policy");
@@ -256,7 +256,6 @@ function _stopAutomation() {
   // track/clip ending before the next poll cannot fire stale work.
   _pendingPlaylistSwitch = null;
   _musicBlendSession = null;
-  _pendingVideoMode = null;
   _steering.cancelPending();
   _persistRuntimeState();
 }
@@ -273,7 +272,6 @@ function _maybeResumeAutomationForBlend(blendState = timeblocks.getMusicBlendSta
   })) return false;
 
   _startAutomation();
-  _videoSkipPressure = { count:0, lastRatingKey:"", lastAt:0 };
   console.log(`[automation] future scheduled ${timeblocks.MUSIC_BLEND_WINDOW_MIN}-minute blend reclaimed automation control`);
   return true;
 }
@@ -295,7 +293,6 @@ function _setManualMode(mode) {
   // Explicit operator intent wins immediately over any queued automatic work.
   _pendingPlaylistSwitch = null;
   _musicBlendSession = null;
-  _pendingVideoMode = null;
   _persistRuntimeState();
   console.log(`[mode] manual override → ${mode} (expires at next music blend ${new Date(expiresAt).toISOString()})`);
 }
@@ -727,14 +724,14 @@ async function plexampResumeIfWePaused() {
 //   clip ends (frontend beacon)   -> advance to next clip (loop at end)
 // ============================================================================
 const _savedVideoMode = _persistedRuntime.videoMode;
-let _roomOwner = _savedVideoMode ? "tv" : "radio"; // sticky: only explicit start of the other medium changes this
-let _pendingVideoMode = null;
+let _roomOwner = _persistedRuntime.roomOwner;
 let _radioReturn = _persistedRuntime.radioReturn || null;
 let _radioReturnLastAttempt = 0;
 let _videoTransitionInFlight = false;
 
 let _videoMode = _savedVideoMode ? {
   ..._savedVideoMode,
+  manualUntil: 0,
   startedAt: videoEvent.nextVideoStart(_savedVideoMode.startedAt),
   index: Math.min(_savedVideoMode.index || 0, Math.max(0, _savedVideoMode.clips.length - 1)),
 } : {
@@ -747,30 +744,18 @@ let _videoMode = _savedVideoMode ? {
   startedAt:     0,
   paused:        false,
   manualUntil:   0,
+  positionMs: 0, durationMs: 0, repeat: "all", shuffle: false, adaptive: true, autoProgram: false,
 };
 if (_videoMode.active) _wasVideoMode = true;
+let _videoQueueRevision = videoEvent.nextVideoStart();
+let _videoSeek = null;
+let _videoSeekSequence = 0;
+let _videoProgressAt = 0;
 
 // Radio may reclaim the room only after TV takeover has observed Plexamp in a
 // definite non-playing state. A persisted TV session starts disarmed so a stale
 // "playing" timeline after reboot cannot instantly kill TV.
 let _radioTakeoverArmed = !_videoMode.active;
-
-function _isManualVideoActive() {
-  const until = Number(_videoMode.manualUntil) || 0;
-  if (!_videoMode.active || !until) return false;
-  if (Date.now() < until) return true;
-  console.log(`[video-mode] manual TV override expired (was ${_videoMode.mode})`);
-  _videoMode.manualUntil = 0;
-  _persistRuntimeState();
-  return false;
-}
-
-// Internal weighted handoffs may move back and forth between old/new video
-// genres during the 20-minute blend. Preserve the next clip position per
-// playlist so returning to a genre does not keep replaying clip #1.
-const _videoPlaylistResumeIndex = new Map(
-  Object.entries(_persistedRuntime.videoResumeIndex || {}).map(([key, value]) => [String(key), value]),
-);
 
 function _persistRuntimeState() {
   runtimeState.save({
@@ -783,10 +768,11 @@ function _persistRuntimeState() {
     manualLights: _manualLights ? { ..._manualLights } : null,
     externalHueHold: _externalHueHold,
     automation: { ..._automation },
-    videoMode: _videoMode.active ? { ..._videoMode } : null,
+    roomOwner: _roomOwner,
+    videoMode: _videoMode.clips.length ? { ..._videoMode } : null,
     radioReturn: _radioReturn ? { ..._radioReturn } : null,
     resumeFallbackIssued: _resumeFallbackIssued,
-    videoResumeIndex: Object.fromEntries(_videoPlaylistResumeIndex),
+    videoResumeIndex: _persistedRuntime.videoResumeIndex,
     steeringEvidence: _steering.evidence(),
   });
 }
@@ -1007,10 +993,11 @@ function _requestRadioReturn(recoveringPause = false) {
   _videoMode.active = false;
   _videoMode.manualUntil = 0;
   _roomOwner = "radio";
+  _videoQueueRevision++;
+  _videoSeek = null;
   _wasVideoMode = false;
   _radioTakeoverArmed = false;
   _videoStopSignal = Date.now();
-  _pendingVideoMode = null;
   _pendingPlaylistSwitch = null;
   _musicBlendSession = null;
   _steering.cancelPending();
@@ -1046,40 +1033,25 @@ async function _completeRadioReturn() {
 }
 
 async function enterVideoMode(playlistKey, {
-  allowBlendMode = false,
-  preservePosition = false,
-  atClipBoundary = false,
-  manualOverride = false,
+  ratingKey = "", resumeQueue = false, selectedIndex = null, autoProgram = false,
 } = {}) {
-  if (_resumeInFlight || _radioReturn || _videoTransitionInFlight) return { ok: false, reason: "handoff_in_progress" };
+  if (_resumeInFlight || _radioReturn || _videoTransitionInFlight || _videoAdvanceInFlight) return { ok: false, reason: "handoff_in_progress" };
   _videoTransitionInFlight = true;
-  trackDJ?.suspend();
   const handoffToken = _videoHandoffToken;
   try {
-  const [clips, playlists] = await Promise.all([fetchVideoPlaylistItems(playlistKey), fetchVideoPlaylists()]);
-  if (!clips.length) return { ok: false, reason: "empty_or_unreadable_playlist" };
-  const title = playlists.find(p => p.ratingKey === String(playlistKey))?.title || String(playlistKey);
+  const previous = _videoMode;
+  const [clips, playlists] = resumeQueue
+    ? [previous.clips.slice(), [{ ratingKey: previous.playlistKey, title: previous.playlistTitle }]]
+    : await Promise.all([fetchVideoPlaylistItems(playlistKey), fetchVideoPlaylists()]);
+  const playlist = playlists.find(p => p.ratingKey === String(playlistKey));
+  if (!playlist || !clips.length) return { ok: false, reason: "empty_or_unreadable_playlist" };
+  const title = playlist.title;
+  const selected = ratingKey ? clips.findIndex(c => c.ratingKey === ratingKey) : selectedIndex;
+  if (selected !== null && (!Number.isInteger(selected) || selected < 0 || selected >= clips.length)) return { ok: false, reason: "invalid_clip" };
 
   const roomMode = _isManualActive() ? _manualMode.mode : blockModeForNow();
-  const playlistMode = _videoPlaylistMode(title) || (manualOverride ? roomMode : "");
-  const activeBlend = (!_isManualActive() && _automation.enabled)
-    ? timeblocks.getMusicBlendState(new Date())
-    : null;
-  const blendAllows = !!(allowBlendMode && activeBlend &&
-    (playlistMode === activeBlend.fromMode || playlistMode === activeBlend.toMode));
-  if (!manualOverride && playlistMode !== roomMode && !blendAllows) {
-    return { ok: false, reason: `playlist_outside_current_block:${playlistMode}:${roomMode}` };
-  }
-
+  const playlistMode = _videoPlaylistMode(title) || roomMode;
   if (handoffToken !== _videoHandoffToken) return { ok: false, reason: "handoff_superseded" };
-  const previous = _videoMode;
-  const switchingPlaylist = previous.active && previous.playlistKey && previous.playlistKey !== String(playlistKey);
-  if (preservePosition && switchingPlaylist && previous.clips.length) {
-    const resumeIndex = atClipBoundary
-      ? (previous.index + 1) % previous.clips.length
-      : previous.index;
-    _videoPlaylistResumeIndex.set(previous.playlistKey, resumeIndex);
-  }
 
   // Handoff is atomic from the system's perspective: silence Radio first, then
   // publish TV ownership. Preserve the pause flag when TV already owns playback.
@@ -1088,6 +1060,7 @@ async function enterVideoMode(playlistKey, {
   // receiver has actually reported a non-playing state. This prevents the
   // previous "bounce" where a stale playing timeline was mistaken for a human
   // Radio override immediately after RSVP itself sent Pause.
+  trackDJ?.suspend();
   const freshTakeover = !previous.active;
   if (freshTakeover) _radioTakeoverArmed = false;
   if (!await _plexampPauseDirect({ preserveExistingPause: previous.active })) {
@@ -1117,23 +1090,23 @@ async function enterVideoMode(playlistKey, {
   _steering.cancelPending();
   _prevPollTrack = null;
 
-  const savedIndex = preservePosition ? _videoPlaylistResumeIndex.get(String(playlistKey)) : undefined;
-  const startIndex = Number.isInteger(savedIndex) && savedIndex >= 0 && savedIndex < clips.length ? savedIndex : 0;
-  const manualUntil = manualOverride
-    ? timeblocks.getNextBoundaryMs(new Date())
-    : (previous.active && Number(previous.manualUntil) > Date.now() ? Number(previous.manualUntil) : 0);
-
+  const savedIndex = resumeQueue ? previous.index : undefined;
+  const startIndex = selected ?? (Number.isInteger(savedIndex) && savedIndex >= 0 && savedIndex < clips.length ? savedIndex : 0);
+  const positionMs = resumeQueue && selected === null ? previous.positionMs || 0 : 0;
+  const manualUntil = 0;
   _videoMode = {
-    active:        true,
-    playlistKey:   String(playlistKey),
-    playlistTitle: title,
-    clips,
-    index:         startIndex,
-    mode:          playlistMode,
-    startedAt:     videoEvent.nextVideoStart(previous.startedAt),
-    paused:        false,
-    manualUntil,
+    active: true, playlistKey: String(playlistKey), playlistTitle: title, clips,
+    index: startIndex, mode: playlistMode, startedAt: videoEvent.nextVideoStart(previous.startedAt),
+    paused: false, manualUntil, positionMs,
+    durationMs: resumeQueue && selected === null ? previous.durationMs || 0 : 0,
+    repeat: previous.repeat || "all", shuffle: !!previous.shuffle, adaptive: previous.adaptive !== false,
+    autoProgram: resumeQueue ? selectedIndex === null && !!previous.autoProgram : autoProgram,
   };
+  _videoSkipPressure = { count: 0, lastAt: 0 };
+  _videoProgressAt = 0;
+  _videoSeek = null;
+  if (_videoMode.shuffle && !resumeQueue) _shuffleVideoUpcoming();
+  _videoQueueRevision++;
   _roomOwner = "tv";
   _wasVideoMode = true;
   _videoStopSignal = 0;
@@ -1147,127 +1120,129 @@ async function enterVideoMode(playlistKey, {
   }
 }
 
-async function _switchVideoToMode(mode, options = {}) {
+async function _switchVideoToMode(mode) {
   const playlists = (await fetchVideoPlaylists()).filter((p) => _videoPlaylistMode(p.title) === mode);
   if (!playlists.length) return false;
   const preferred = playlists.find((p) => p.ratingKey !== _videoMode.playlistKey) || playlists[0];
-  const r = await enterVideoMode(preferred.ratingKey, options);
+  const r = await enterVideoMode(preferred.ratingKey);
   return !!r.ok;
 }
 
-let _videoSkipPressure = { count: 0, lastRatingKey: "", lastAt: 0 };
+let _videoSkipPressure = { count: 0, lastAt: 0 };
 
-async function _steerVideoLaneAfterSkip(ratingKey) {
-  const now = Date.now();
-  if (_videoSkipPressure.lastAt && now - _videoSkipPressure.lastAt > 10 * 60 * 1000) _videoSkipPressure.count = 0;
-  if (ratingKey && ratingKey !== _videoSkipPressure.lastRatingKey) _videoSkipPressure.count += 1;
-  _videoSkipPressure.lastRatingKey = ratingKey || "";
-  _videoSkipPressure.lastAt = now;
-  if (_videoSkipPressure.count < 2) return false;
+function _shuffleVideoUpcoming() {
+  const slots = [];
+  for (let i = _videoMode.index + 1; i < _videoMode.clips.length; i++) {
+    if (!_videoMode.clips[i].manual) slots.push(i);
+  }
+  for (let i = slots.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const a = slots[i], b = slots[j];
+    [_videoMode.clips[a], _videoMode.clips[b]] = [_videoMode.clips[b], _videoMode.clips[a]];
+  }
+}
 
-  // Steer laterally inside the genre the current video lane actually belongs to.
-  // During a weighted blend that may be the incoming genre before the clock
-  // reaches the hard boundary.
-  const mode = _videoMode.mode || (_isManualActive() ? _manualMode.mode : blockModeForNow());
-  const playlists = (await fetchVideoPlaylists()).filter((p) => _videoPlaylistMode(p.title) === mode);
-  if (playlists.length < 2) { _videoSkipPressure.count = 0; return false; }
-  const current = playlists.findIndex((p) => p.ratingKey === _videoMode.playlistKey);
-  const next = playlists[(current < 0 ? 0 : current + 1) % playlists.length];
-  _videoSkipPressure = { count: 0, lastRatingKey: "", lastAt: 0 };
-  if (!next || next.ratingKey === _videoMode.playlistKey) return false;
-  const r = await enterVideoMode(next.ratingKey, {
-    allowBlendMode: true,
-    preservePosition: true,
-    atClipBoundary: true,
-  });
-  if (r.ok) console.log(`[video-mode] skip pressure steered ${mode} -> "${next.title}"`);
-  return !!r.ok;
+function _selectVideoIndex(index) {
+  _videoMode.index = index;
+  _videoMode.startedAt = videoEvent.nextVideoStart(_videoMode.startedAt);
+  _videoMode.paused = false;
+  _videoMode.positionMs = 0;
+  _videoMode.durationMs = 0;
+  _videoProgressAt = 0;
+  _videoSeek = null;
+  _videoMeta = null;
+  _videoQueueRevision++;
+  _bumpVideoHandoffToken();
+  _persistRuntimeState();
+}
+
+function _steerVideoUpcoming() {
+  const next = _videoMode.index + 1;
+  const clips = _videoMode.clips;
+  if (next >= clips.length || clips[next].manual) return;
+  const eligible = clips.slice(next).map((clip, i) => ({ clip, i: next + i }))
+    .filter(({clip}) => !clip.manual);
+  if (eligible.length < 2) return;
+  const score = (clip) => _computeIntelligence(clip.ratingKey, null, videoSkipTracker).rating;
+  eligible.sort((a, b) => score(b.clip) - score(a.clip) || b.i - a.i);
+  const best = eligible[0].i;
+  [clips[next], clips[best]] = [clips[best], clips[next]];
+}
+
+async function _extendAutoVideoQueue() {
+  const instance = videoEvent.activePlaybackId(_videoMode);
+  const canContinue = () => _videoMode.active && videoEvent.activePlaybackId(_videoMode) === instance;
+  const currentMode = _videoMode.mode;
+  const timeMode = blockModeForNow();
+  const candidates = (await fetchVideoPlaylists()).filter(p =>
+    p.ratingKey !== _videoMode.playlistKey &&
+    (_videoPlaylistMode(p.title) === currentMode || _videoPlaylistMode(p.title) === timeMode));
+  if (!canContinue() || !candidates.length) return false;
+  const weighted = candidates.flatMap(p => Array(_videoPlaylistMode(p.title) === currentMode ? 3 : 2).fill(p));
+  const chosen = weighted[Math.floor(Math.random() * weighted.length)];
+  const clips = await fetchVideoPlaylistItems(chosen.ratingKey);
+  if (!canContinue() || !clips.length) return false;
+  _videoMode.clips = clips;
+  _videoMode.playlistKey = chosen.ratingKey;
+  _videoMode.playlistTitle = chosen.title;
+  _videoMode.mode = _videoPlaylistMode(chosen.title);
+  _videoMode.index = 0;
+  if (_videoMode.shuffle) _shuffleVideoUpcoming();
+  return true;
 }
 
 let _videoAdvanceInFlight = false;
 async function advanceVideoMode({ skipped = false } = {}) {
-  if (_videoAdvanceInFlight || !_videoMode.active || !_videoMode.clips.length) return;
+  if (_videoAdvanceInFlight || _videoTransitionInFlight || !_videoMode.active || !_videoMode.clips.length) return;
   _videoAdvanceInFlight = true;
   try {
-  const instance = videoEvent.activePlaybackId(_videoMode);
-  const finished = _videoMode.clips[_videoMode.index];
-
-  // Settle reputation for the clip that actually ended BEFORE switching lanes
-  // or genres. The old code changed playlists first when a boundary was pending,
-  // which silently lost the completed clip's play record.
-  if (finished && finished.ratingKey) {
-    const item = { ratingKey: finished.ratingKey, title: finished.title, artist: _videoMode.playlistTitle };
-    try {
-      if (skipped) videoSkipTracker.recordSkip(item, 0);
-      else videoSkipTracker.recordPlay(item);
-    } catch (_) {}
-
-    const manualVideoActive = _isManualVideoActive();
-
-    // Two skips steer laterally inside the CURRENT video genre/lane family.
-    // An explicit admin-picked TV playlist is sticky until its boundary expiry.
-    if (skipped && _automation.enabled && !manualVideoActive && await _steerVideoLaneAfterSkip(finished.ratingKey)) return;
-    if (!skipped) _videoSkipPressure = { count: 0, lastRatingKey: "", lastAt: 0 };  }
-
-  const manualVideoActive = _isManualVideoActive();
-  if (_automation.enabled && !_isManualActive() && !manualVideoActive) {
-    const blend = timeblocks.getMusicBlendState(new Date());
-    const targetMode = videoBlendPolicy.chooseNextVideoMode({
-      currentMode: _videoMode.mode,
-      blendState: blend,
-      pendingMode: _pendingVideoMode,
-      automationEnabled: _automation.enabled,
-      manualActive: false,
-    });
-
-    if (blend) _pendingVideoMode = null;
-    else if (_pendingVideoMode) _pendingVideoMode = null;
-
-    if (targetMode && targetMode !== _videoMode.mode) {
-      const moved = await _switchVideoToMode(targetMode, {
-        allowBlendMode: !!blend,
-        preservePosition: true,
-        atClipBoundary: true,
-      });
-      if (moved) {
-        if (blend) console.log(`[video-mode] weighted blend ${blend.oldPct}/${blend.newPct} -> ${targetMode}`);
+    const finished = _videoMode.clips[_videoMode.index];
+    const pct = _videoMode.durationMs > 0 ? Math.min(1, _videoMode.positionMs / _videoMode.durationMs) : 0;
+    if (finished) {
+      const item = { ratingKey: finished.ratingKey, title: finished.title, artist: _videoMode.playlistTitle };
+      try {
+        if (skipped) videoSkipTracker.recordSkip(item, pct);
+        else videoSkipTracker.recordPlay(item);
+      } catch (_) {}
+      if (skipped && pct < 0.70 && _videoMode.adaptive && _automation.enabled) {
+        const now = Date.now();
+        if (now - _videoSkipPressure.lastAt > 600000) _videoSkipPressure.count = 0;
+        _videoSkipPressure.lastAt = now;
+        if (++_videoSkipPressure.count >= 2) {
+          _steerVideoUpcoming();
+          _videoSkipPressure.count = 0;
+        }
+      } else _videoSkipPressure.count = 0;
+    }
+    let next = _videoMode.index + 1;
+    if (!skipped && _videoMode.repeat === "one") next = _videoMode.index;
+    if (next >= _videoMode.clips.length) {
+      if (_videoMode.repeat === "off") {
+        _videoMode.positionMs = 0;
+        await exitVideoMode("admin-stop");
         return;
       }
+      const instance = videoEvent.activePlaybackId(_videoMode);
+      if (_videoMode.repeat === "all" && _videoMode.autoProgram && _videoMode.adaptive && _automation.enabled) {
+        await _extendAutoVideoQueue();
+        if (!_videoMode.active || videoEvent.activePlaybackId(_videoMode) !== instance) return;
+      }
+      next = 0;
     }
-  }
-
-  // A remote action may have replaced/stopped the clip during a network call.
-  if (!_videoMode.active || videoEvent.activePlaybackId(_videoMode) !== instance) return;
-  _videoMode.index = (_videoMode.index + 1) % _videoMode.clips.length;
-  _videoMode.startedAt = videoEvent.nextVideoStart(_videoMode.startedAt);
-  _videoMode.paused = false;
-  _videoMeta = null;
-  _persistRuntimeState();
-  const next = _videoMode.clips[_videoMode.index];
-  console.log(`[video-mode] advance -> [${_videoMode.index + 1}/${_videoMode.clips.length}] "${(next && (next.title || next.ratingKey)) || "?"}"`);
+    _selectVideoIndex(next);
   } finally {
     _videoAdvanceInFlight = false;
   }
 }
 
-// Step BACK one clip (operator "previous"). Unlike advance, this does not record
-// a play for the current clip — going back isn't a completed listen. Resumes
-// playing so the previous clip starts immediately.
 function prevVideoMode() {
   if (!_videoMode.active || !_videoMode.clips.length) return;
-  const len = _videoMode.clips.length;
-  _videoMode.index = (_videoMode.index - 1 + len) % len;
-  _bumpVideoHandoffToken();
-  _videoMode.startedAt = videoEvent.nextVideoStart(_videoMode.startedAt);
-  _videoMode.paused = false;
-  _videoMeta = null;
-  _persistRuntimeState();
-  const prev = _videoMode.clips[_videoMode.index];
-  console.log(`[video-mode] prev -> [${_videoMode.index + 1}/${len}] "${(prev && (prev.title || prev.ratingKey)) || "?"}"`);
+  _selectVideoIndex(_videoMode.positionMs > 3000 ? _videoMode.index : Math.max(0, _videoMode.index - 1));
 }
 
 function setVideoPaused(paused) {
   if (!_videoMode.active) return false;
+  if (_videoTransitionInFlight || _videoAdvanceInFlight) return false;
   _videoMode.paused = !!paused;
   _persistRuntimeState();
   console.log(`[video-mode] ${_videoMode.paused ? "paused" : "resumed"} [${_videoMode.index + 1}/${_videoMode.clips.length}]`);
@@ -1282,6 +1257,8 @@ async function exitVideoMode(reason) {
   console.log(`[video-mode] OFF (${reason})`);
   _videoMode.active = false;
   _videoMode.manualUntil = 0;
+  _videoQueueRevision++;
+  _videoSeek = null;
   _wasVideoMode = false;
   _radioTakeoverArmed = false;
   _bumpVideoHandoffToken();
@@ -1364,11 +1341,9 @@ async function _videoModeState({ bass, energy }) {
     else { meta = await _fetchVideoMeta(ratingKey); _videoMeta = meta; }
   }
   // A late metadata response must not combine the previous clip with a new playback ID.
-  if (playbackId !== videoEvent.activePlaybackId(_videoMode)) return lastState;
+  if (playbackId !== videoEvent.activePlaybackId(_videoMode)) return _videoMode.active ? lastState : _idleState({ bass, energy, error: "" });
   const plexArt = meta ? buildPlexArtUrl(meta.thumb) : "";
   const paused  = !!_videoMode.paused;
-  const manualVideoActive = _isManualVideoActive();
-
   return {
     appState: paused ? "VIDEO_PAUSED" : "VIDEO_PLAYING",
     media: {
@@ -1381,13 +1356,14 @@ async function _videoModeState({ bass, energy }) {
       playbackId,
       artUrl:       plexArt ? `/art?url=${encodeURIComponent(plexArt)}` : "",
       mediaUrl:     ratingKey ? `/media/${ratingKey}` : "",
-      viewOffsetMs: 0,
-      durationMs:   (meta && meta.duration) || 0,
+      viewOffsetMs: _videoMode.positionMs || 0,
+      durationMs: _videoMode.durationMs || (meta && meta.duration) || 0,
+      seek: _videoSeek,
     },
     mode:         {
       current: mode,
-      source: manualVideoActive ? "manual" : "video-session",
-      manualExpiresAt: manualVideoActive ? (Number(_videoMode.manualUntil) || 0) : 0,
+      source: _videoMode.autoProgram ? "video-session" : "manual",
+      manualExpiresAt: 0,
     },
     video:        { phase: paused ? "paused" : "playing" },
     intelligence: _computeIntelligence(ratingKey, null, videoSkipTracker),
@@ -1564,17 +1540,6 @@ async function pollSessions() {
     // While video mode is active, the SERVER owns video state. The only thing
     // that ends it is OUR Plexamp actually playing (the user started music).
     if (_videoMode.active) {
-      const manualVideoActive = _isManualVideoActive();
-      if (_automation.enabled && !_isManualActive() && !manualVideoActive) {
-        // During the 20-minute handoff, clip-end weighting owns genre choice.
-        // Outside it, queue the canonical block and switch only when the clip ends.
-        if (musicBlend) {
-          _pendingVideoMode = null;
-        } else if (_videoMode.mode !== timeBlockMode) {
-          _pendingVideoMode = timeBlockMode;
-        }
-      }
-
       const directState = await _plexampStateDirect();
       if (!_radioTakeoverArmed) {
         if (directState === "paused" || directState === "stopped") {
@@ -1700,7 +1665,10 @@ async function pollSessions() {
       _suppressedVideoRatingKey = "";
     }
 
-    if (!t.isVideo && t.playerState === "playing") _roomOwner = "radio";
+    if (!t.isVideo && t.playerState === "playing" && _roomOwner !== "radio") {
+      _roomOwner = "radio";
+      _persistRuntimeState();
+    }
     if (_roomOwner === "tv" && !t.isVideo) {
       lastState = _idleState({ bass, energy, error: "" });
       return;
@@ -2122,7 +2090,7 @@ app.get("/state",  (_req, res) => {
   // Include config health so admin can surface critical configuration errors.
   // (empty PLEX_TOKEN is the big one — silently breaks everything).
   res.json({
-    ...(_radioReturn ? _idleState({ ...featuresNow(), error: _radioReturn.error }) : lastState),
+    ...(_radioReturn || (_roomOwner === "tv" && !_videoMode.active) ? _idleState({ ...featuresNow(), error: _radioReturn?.error || "" }) : lastState),
     owner: _roomOwner,
     radioReturn: _radioReturn ? { id: _radioReturn.id, kioskConfirmed: _radioReturn.kioskConfirmed, error: _radioReturn.error } : null,
     // Handoff ownership changes can occur between poll snapshots (for example,
@@ -2345,6 +2313,125 @@ app.post("/admin/plexamp/pause", async (req, res) => {
 });
 
 // -- Admin: local video mode (Pi-local, admin-triggered) --
+app.get("/remote", (_req, res) => res.redirect("/remote.html"));
+
+app.get("/admin/video/items/:playlistKey", async (req, res) => {
+  const key = req.params.playlistKey;
+  if (!/^\d+$/.test(key)) return res.status(400).json({ ok: false, error: "invalid_playlist_key" });
+  const playlists = await fetchVideoPlaylists();
+  if (!playlists.some(p => p.ratingKey === key)) return res.status(404).json({ ok: false, error: "video_playlist_not_found" });
+  res.json({ ok: true, clips: await fetchVideoPlaylistItems(key) });
+});
+
+app.get("/admin/video/queue", (req, res) => {
+  res.json({
+    ok: true, revision: _videoQueueRevision, owner: _roomOwner,
+    active: _videoMode.active, paused: _videoMode.paused, transitioning: !!(_radioReturn || _videoTransitionInFlight),
+    playlistKey: _videoMode.playlistKey, title: _videoMode.playlistTitle,
+    index: _videoMode.index, repeat: _videoMode.repeat, shuffle: _videoMode.shuffle, adaptive: _videoMode.adaptive, autoProgram: _videoMode.autoProgram,
+    positionMs: _videoSeek?.positionMs ?? (_videoMode.positionMs || 0),
+    durationMs: _videoMode.durationMs || _videoMeta?.duration || 0,
+    playbackId: videoEvent.activePlaybackId(_videoMode),
+    progressFresh: Date.now() - _videoProgressAt < 8000,
+    ...(String(req.query.revision) === String(_videoQueueRevision) ? {} : { clips: _videoMode.clips }),
+  });
+});
+
+// Start an appropriately programmed neighborhood without imposing clock-based interruptions.
+app.post("/admin/video/dj", async (_req, res) => {
+  const playlists = await fetchVideoPlaylists();
+  const preferred = playlists.filter(p => _videoPlaylistMode(p.title) === blockModeForNow());
+  const choices = preferred.length ? preferred : playlists;
+  if (!choices.length) return res.status(404).json({ ok: false, error: "no_video_playlists" });
+  const chosen = choices[Math.floor(Math.random() * choices.length)];
+  const result = await enterVideoMode(chosen.ratingKey, { autoProgram: true });
+  if (!result.ok) return res.status(409).json({ ok: false, error: result.reason });
+  res.json(result);
+});
+
+app.post("/admin/video/queue", async (req, res) => {
+  const body = req.body || {};
+  const reject = (status, error) => res.status(status).json({ ok: false, error });
+  const valid = () => body.revision === _videoQueueRevision && !_videoTransitionInFlight && !_videoAdvanceInFlight && !_radioReturn;
+  if (!valid()) return reject(409, "queue_changed_or_busy");
+  const clips = _videoMode.clips;
+  const index = body.index;
+  const upcoming = i => Number.isInteger(i) && i > _videoMode.index && i < clips.length;
+  switch (body.action) {
+    case "play":
+      if (!Number.isInteger(index) || index < 0 || index >= clips.length) return reject(400, "invalid_clip");
+      if (!_videoMode.active) {
+        const result = await enterVideoMode(_videoMode.playlistKey, { resumeQueue: true, selectedIndex: index });
+        if (!result.ok) return reject(409, result.reason);
+      } else { _videoMode.autoProgram = false; _selectVideoIndex(index); }
+      return res.json({ ok: true });
+    case "remove":
+      if (!upcoming(index)) return reject(400, "not_upcoming");
+      clips.splice(index, 1);
+      break;
+    case "move":
+      if (!upcoming(index) || !upcoming(body.to)) return reject(400, "not_upcoming");
+      const [moved] = clips.splice(index, 1);
+      clips.splice(body.to, 0, { ...moved, manual: true });
+      break;
+    case "next":
+    case "add": {
+      if (!clips.length) return reject(400, "start_a_playlist_first");
+      if (clips.length >= 5000) return reject(400, "queue_full");
+      const key = String(body.playlistKey || "");
+      const ratingKey = String(body.ratingKey || "");
+      if (!/^\d+$/.test(key) || !/^\d+$/.test(ratingKey)) return reject(400, "invalid_clip");
+      const playlists = await fetchVideoPlaylists();
+      if (!playlists.some(p => p.ratingKey === key)) return reject(404, "video_playlist_not_found");
+      const clip = (await fetchVideoPlaylistItems(key)).find(c => c.ratingKey === ratingKey);
+      if (!clip) return reject(404, "video_not_found");
+      if (!valid()) return reject(409, "queue_changed_or_busy");
+      clips.splice(body.action === "next" ? _videoMode.index + 1 : clips.length, 0, { ...clip, manual: true });
+      break;
+    }
+    case "settings": {
+      if (!["all", "one", "off"].includes(body.repeat) || typeof body.shuffle !== "boolean" || typeof body.adaptive !== "boolean") return reject(400, "invalid_settings");
+      const enableShuffle = body.shuffle && !_videoMode.shuffle;
+      _videoMode.repeat = body.repeat;
+      _videoMode.shuffle = body.shuffle;
+      _videoMode.adaptive = body.adaptive;
+      if (enableShuffle) _shuffleVideoUpcoming();
+      break;
+    }
+    default: return reject(400, "invalid_action");
+  }
+  if (body.action !== "settings") _videoMode.autoProgram = false;
+  _videoQueueRevision++;
+  _persistRuntimeState();
+  res.json({ ok: true, revision: _videoQueueRevision });
+});
+
+app.post("/admin/video/seek", (req, res) => {
+  const { playbackId, positionMs } = req.body || {};
+  if (!_videoMode.active || playbackId !== videoEvent.activePlaybackId(_videoMode) || _videoTransitionInFlight) return res.status(409).json({ ok: false, error: "playback_changed" });
+  const duration = _videoMode.durationMs || _videoMeta?.duration || 0;
+  if (!Number.isFinite(positionMs) || positionMs < 0 || !duration || positionMs > duration) return res.status(400).json({ ok: false, error: "invalid_position" });
+  _videoSeekSequence = videoEvent.nextVideoStart(_videoSeekSequence);
+  _videoSeek = { id: String(_videoSeekSequence), positionMs };
+  res.json({ ok: true });
+});
+
+app.post("/api/video-progress", (req, res) => {
+  if (!localOnlyRequest(req)) return res.status(403).json({ ok: false, error: "local_only" });
+  const body = req.body || {};
+  if (!videoEvent.eventMatchesActiveVideo(body, _videoMode)) return res.json({ ok: true, ignored: true });
+  if (!Number.isFinite(body.positionMs) || !Number.isFinite(body.durationMs) ||
+      body.positionMs < 0 || body.durationMs <= 0 || body.positionMs > body.durationMs + 1000) return res.status(400).json({ ok: false, error: "invalid_progress" });
+  if (_videoSeek && body.seekId !== _videoSeek.id) return res.json({ ok: true, ignored: true });
+  const sought = !!_videoSeek;
+  _videoSeek = null;
+  _videoMode.positionMs = Math.min(body.positionMs, body.durationMs);
+  _videoMode.durationMs = body.durationMs;
+  _videoProgressAt = Date.now();
+  if (sought) _persistRuntimeState();
+  res.json({ ok: true });
+});
+
 app.get("/admin/video-playlists", async (_req, res) => {
   const playlists = await fetchVideoPlaylists();
   res.json({
@@ -2364,7 +2451,7 @@ app.get("/admin/video-playlists", async (_req, res) => {
 app.post("/admin/video/play/:playlistKey", async (req, res) => {
   const key = String(req.params.playlistKey || "");
   if (!/^\d+$/.test(key)) return res.status(400).json({ ok: false, error: "invalid_playlist_key" });
-  const r = await enterVideoMode(key, { manualOverride: true, preservePosition: true });
+  const r = await enterVideoMode(key, { ratingKey: String(req.body?.ratingKey || "") });
   if (!r.ok) return res.status(400).json({ ok: false, error: r.reason });
   try { await pollSessions(); } catch (_) {}
   res.json({ ok: true, title: r.title, clips: r.clips, mode: r.mode, manualUntil: r.manualUntil });
@@ -2396,6 +2483,7 @@ app.post("/admin/video/stop", async (_req, res) => {
     lastState = _idleState({ ...featuresNow(), error: "" });
   }
   await exitVideoMode("admin-stop");
+  if (_roomOwner === "tv") lastState = _idleState({ ...featuresNow(), error: "" });
   try { await pollSessions(); } catch (_) {}
   res.json({ ok: true });
 });
@@ -2425,7 +2513,10 @@ app.post("/admin/video/pause", async (_req, res) => {
 });
 
 app.post("/admin/video/resume", async (_req, res) => {
-  if (!setVideoPaused(false)) return res.status(400).json({ ok: false, error: "video_not_active" });
+  if (!_videoMode.active && _videoMode.clips.length) {
+    const result = await enterVideoMode(_videoMode.playlistKey, { resumeQueue: true });
+    if (!result.ok) return res.status(409).json({ ok: false, error: result.reason });
+  } else if (!setVideoPaused(false)) return res.status(400).json({ ok: false, error: "video_not_active" });
   try { await pollSessions(); } catch (_) {}
   res.json({ ok: true, paused: false, index: _videoMode.index, total: _videoMode.clips.length });
 });
@@ -2480,13 +2571,7 @@ app.post("/mode/clear", async (_req, res) => {
   _steering.onBoundaryOrModeChange(scheduledMode);
 
   if (_roomOwner === "tv") {
-    // Rejoin TV automation without starting Radio underneath it. During an
-    // active blend, clip-end weighting owns the next genre; outside the blend,
-    // queue the canonical block for the next natural clip boundary.
     _pendingPlaylistSwitch = null;
-    _pendingVideoMode = (blend || !_videoMode.active || _videoMode.mode === scheduledMode)
-      ? null
-      : scheduledMode;
   } else if (!trackDJ) {
     if (blend) {
       // Explicitly clearing manual mode during a handoff rejoins the weighted
@@ -2519,12 +2604,9 @@ app.post("/mode/:mode", async (req, res) => {
   // Manual block selection acts on whichever medium owns playback. It never
   // changes Radio <-> TV ownership by itself.
   if (_roomOwner === "tv") {
-    _pendingVideoMode = null;
     if (_videoMode.active) {
       const moved = await _switchVideoToMode(mode);
       if (!moved) console.warn(`[video-mode] no video lane configured for ${mode}`);
-    } else {
-      _pendingVideoMode = mode; // TV remains owner but silent.
     }
   } else if (!trackDJ) {
     _fireImmediatePlaylistSwitch(mode, "manual override");
@@ -2544,10 +2626,8 @@ app.post("/admin/force-timeblock-sync", async (_req, res) => {
 
   if (_roomOwner === "tv") {
     _pendingPlaylistSwitch = null;
-    _pendingVideoMode = null;
     let moved = false;
     if (_videoMode.active) moved = await _switchVideoToMode(mode);
-    else _pendingVideoMode = mode;
     return res.json({ ok: true, mode, owner: "tv", moved });
   }
 
@@ -2803,6 +2883,11 @@ app.post("/video-failed", async (req, res) => {
     const recovered = videoRecovery.removeFailedActiveClip(_videoMode, ratingKey);
     if (recovered.ok && !recovered.empty) {
       _videoMode = recovered.state;
+      _videoMode.positionMs = 0;
+      _videoMode.durationMs = 0;
+      _videoSeek = null;
+      _videoProgressAt = 0;
+      _videoQueueRevision++;
       _videoMeta = null;
       _bumpVideoHandoffToken();
       _persistRuntimeState();
@@ -2811,6 +2896,8 @@ app.post("/video-failed", async (req, res) => {
     }
     if (recovered.ok && recovered.empty) {
       console.warn(`[video-mode] final playable clip failed (${ratingKey})`);
+      _videoMode.clips = [];
+      _videoQueueRevision++;
       if (_plexampPausedByRsvp) {
         _requestRadioReturn();
       } else {

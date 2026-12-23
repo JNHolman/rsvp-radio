@@ -20,6 +20,7 @@ const DEFAULT_STATE = Object.freeze({
   manualMode: null,
   manualLights: null,
   automation: { enabled: true, manualStop: false, stoppedMode: null, stoppedAt: 0 },
+  roomOwner: "radio",
   videoMode: null,
   radioReturn: null,
   resumeFallbackIssued: false,
@@ -35,20 +36,26 @@ function normalizeMode(value) {
 
 function normalize(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
-  const vm = src.videoMode && typeof src.videoMode === "object" && src.videoMode.active
+  const vm = src.videoMode && typeof src.videoMode === "object"
     ? {
-        active: true,
+        active: !!src.videoMode.active,
         playlistKey: String(src.videoMode.playlistKey || ""),
         playlistTitle: String(src.videoMode.playlistTitle || ""),
         clips: Array.isArray(src.videoMode.clips)
           ? src.videoMode.clips
               .filter((c) => c && /^\d+$/.test(String(c.ratingKey || "")))
-              .map((c) => ({ ratingKey: String(c.ratingKey), title: String(c.title || "") }))
+              .map((c) => ({ ratingKey: String(c.ratingKey), title: String(c.title || ""), ...(c.manual ? { manual: true } : {}) }))
           : [],
         index: Number.isInteger(src.videoMode.index) ? Math.max(0, src.videoMode.index) : 0,
         mode: normalizeMode(src.videoMode.mode),
         startedAt: Number.isFinite(Number(src.videoMode.startedAt)) ? Number(src.videoMode.startedAt) : 0,
         paused: !!src.videoMode.paused,
+        positionMs: Math.max(0, Number(src.videoMode.positionMs) || 0),
+        durationMs: Math.max(0, Number(src.videoMode.durationMs) || 0),
+        repeat: ["all", "one", "off"].includes(src.videoMode.repeat) ? src.videoMode.repeat : "all",
+        shuffle: !!src.videoMode.shuffle,
+        adaptive: src.videoMode.adaptive !== false,
+        autoProgram: !!src.videoMode.autoProgram,
         manualUntil: Number.isFinite(Number(src.videoMode.manualUntil))
           ? Math.max(0, Number(src.videoMode.manualUntil))
           : 0,
@@ -57,7 +64,7 @@ function normalize(raw) {
 
   // Keep a half-completed TV -> Radio handoff across service restarts.
   const rr = src.radioReturn;
-  const radioReturn = rr && !vm && /^\d+$/.test(String(rr.id || ""))
+  const radioReturn = rr && !vm?.active && /^\d+$/.test(String(rr.id || ""))
     ? { id: String(rr.id), kioskConfirmed: !!rr.kioskConfirmed, fallbackIssued: !!rr.fallbackIssued, error: String(rr.error || "").slice(0, 128) }
     : null;
 
@@ -104,7 +111,8 @@ function normalize(raw) {
   return {
     version: 7,
     plexampPausedByRsvp: !!src.plexampPausedByRsvp,
-    wasVideoMode: !!src.wasVideoMode || !!vm,
+    wasVideoMode: !!src.wasVideoMode || !!vm?.active,
+    roomOwner: radioReturn ? "radio" : vm?.active || src.roomOwner === "tv" ? "tv" : "radio",
     lightsEnabled: src.lightsEnabled !== false,
     lightsScene: (() => { const v = String(src.lightsScene || "").toLowerCase(); return hasScene(v) || /^ambient-(day|night)$/.test(v) ? v : normalizeMode(v); })(),
     externalHueHold: !!src.externalHueHold,

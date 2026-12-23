@@ -111,6 +111,43 @@ test("video mode: list playlists, play, auto-advance, and Plexamp override", asy
     st = await (await fetch(`${server.baseUrl}/state`)).json();
     assert.equal(st.media.mediaUrl, "/media/201", "old occurrence cannot advance the replay");
 
+    const post = (path, body = {}) => fetch(server.baseUrl + path, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const getQueue = async () => (await fetch(server.baseUrl + "/admin/video/queue")).json();
+    let q = await getQueue();
+    assert.equal(q.active, true);
+    const progress = { ratingKey: "201", playbackId: q.playbackId, positionMs: 12000, durationMs: 60000 };
+    assert.equal((await post("/api/video-progress", progress)).status, 200);
+    q = await getQueue();
+    assert.equal(q.positionMs, 12000);
+    assert.equal((await post("/admin/video/seek", { playbackId: q.playbackId, positionMs: 30000 })).status, 200);
+    assert.equal((await getQueue()).positionMs, 30000);
+    assert.equal((await (await post("/api/video-progress", progress)).json()).ignored, true, "pre-seek telemetry cannot overwrite the target");
+    await delay(400);
+    st = await (await fetch(server.baseUrl + "/state")).json();
+    assert.ok(st.media.seek?.id);
+    await post("/api/video-progress", { ...progress, seekId: st.media.seek.id, positionMs: 30000 });
+    assert.equal((await getQueue()).positionMs, 30000);
+    assert.equal((await post("/admin/video/queue", { action: "next", revision: q.revision, playlistKey: "42", ratingKey: "202" })).status, 200);
+    q = await getQueue();
+    assert.equal(q.clips.length, 3);
+    assert.equal(q.clips[1].manual, true);
+    assert.equal((await post("/admin/video/queue", { action: "remove", revision: q.revision - 1, index: 2 })).status, 409);
+    assert.equal((await post("/admin/video/queue", { action: "remove", revision: q.revision, index: 2 })).status, 200);
+    assert.equal((await post("/admin/video/pause")).status, 200);
+    assert.equal((await getQueue()).paused, true);
+    assert.equal((await post("/admin/video/stop")).status, 200);
+    q = await getQueue();
+    assert.equal(q.owner, "tv");
+    assert.equal(q.active, false);
+    assert.equal(q.clips.length, 2);
+    assert.equal((await post("/admin/video/resume")).status, 200);
+    q = await getQueue();
+    assert.equal(q.active, true);
+    assert.equal(q.positionMs, 30000);
+    assert.notEqual(q.playbackId, progress.playbackId);
+
     // 4. Plexamp starts playing → video mode exits (music wins, sticky)
     state.plexampPlaying = true;
     await delay(500);
@@ -122,7 +159,7 @@ test("video mode: list playlists, play, auto-advance, and Plexamp override", asy
   }
 });
 
-test("manual admin video may play outside the current block and holds until the next boundary", async () => {
+test("manual admin video may play outside the current block and does not expire at a clock boundary", async () => {
   const timeblocks = require("../../shared/timeblocks");
   const modes = ["lofi", "lounge", "rap", "rnb"];
   const currentMode = timeblocks.blockModeForDate(new Date());
@@ -170,13 +207,12 @@ test("manual admin video may play outside the current block and holds until the 
   });
 
   try {
-    const before = Date.now();
     const r = await fetch(`${server.baseUrl}/admin/video/play/99`, { method: "POST" });
     assert.equal(r.status, 200, "explicit admin video selection must bypass the current block");
     const body = await r.json();
     assert.equal(body.ok, true);
     assert.equal(body.mode, manualMode);
-    assert.ok(body.manualUntil > before, "manual video selection gets a future boundary expiry");
+    assert.equal(body.manualUntil, 0, "manual video selection has no clock expiry");
 
     const st = await (await fetch(`${server.baseUrl}/state`)).json();
     assert.equal(st.media.type, "video");
