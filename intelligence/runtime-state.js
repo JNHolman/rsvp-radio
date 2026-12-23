@@ -44,7 +44,11 @@ function normalize(raw) {
         clips: Array.isArray(src.videoMode.clips)
           ? src.videoMode.clips
               .filter((c) => c && /^\d+$/.test(String(c.ratingKey || "")))
-              .map((c) => ({ ratingKey: String(c.ratingKey), title: String(c.title || ""), ...(c.manual ? { manual: true } : {}) }))
+              .map((c) => ({ ratingKey: String(c.ratingKey), title: String(c.title || ""),
+                ...(c.manual ? { manual: true } : {}),
+                ...(c.fileName ? { fileName: String(c.fileName).slice(0, 512) } : {}),
+                ...(/^\d+$/.test(String(c.playlistKey || "")) ? { playlistKey: String(c.playlistKey), playlistTitle: String(c.playlistTitle || "") } : {}),
+              }))
           : [],
         index: Number.isInteger(src.videoMode.index) ? Math.max(0, src.videoMode.index) : 0,
         mode: normalizeMode(src.videoMode.mode),

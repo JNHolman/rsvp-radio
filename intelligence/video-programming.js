@@ -11,7 +11,8 @@ const NEIGHBORHOODS = [
   ["90s Hits", "nostalgia", "lounge", ["90s Hits", "90s Essentials"]],
   ["2000s Hits", "nostalgia", "lounge", ["2000s Hits", "2000s Essentials"]],
   ["Throwback Hits", "nostalgia", "lounge", ["Throwback Hits", "Throwbacks"]],
-  ["Funk / Disco", "day", "lounge", ["Funk", "Funk / Disco", "Funk / Disco / Boogie"]],
+  ["Funk / Disco", "day", "lounge", ["Funk", "Disco", "Funk / Disco", "Funk / Disco / Boogie"]],
+  ["Golden Age Hip-Hop", "nostalgia", "rap", ["Golden Age Hip-Hop"]],
   ["Southern Soul / Trail Ride", "day", "rnb", ["Southern Soul", "Southern Soul / Trail Ride", "Trail Ride"]],
   ["R&B Party / Uptempo", "party", "rnb", ["R&B Party / Uptempo", "Uptempo R&B", "R&B Party"]],
   ["Blend / Rap-R&B", "party", "rnb", ["Blend / Rap-R&B", "Blend / Rap-R&B Crossover", "Rap-R&B Crossover"]],
@@ -63,7 +64,7 @@ const DAYPARTS = [
   { start: 14, label: "Afternoon Hits", weights: {
     "90s Hits": 6, "2000s Hits": 6, "Throwback Hits": 5, "Cookout Hits": 5,
     "R&B Party / Uptempo": 4, "R&B Day Party": 3, "Blend / Rap-R&B": 3,
-    "Funk / Disco": 2, "Southern Soul / Trail Ride": 2,
+    "Funk / Disco": 2, "Southern Soul / Trail Ride": 2, "Golden Age Hip-Hop": 3,
   } },
   { start: 18, label: "Game Night & Party", weights: {
     "Game Night": 6, "Party / Club Rap": 5, "R&B Party / Uptempo": 4,
@@ -104,4 +105,131 @@ function chooseVideoPlaylist(playlists, { date = new Date(), currentKey = "", cu
   return weighted[weighted.length - 1].playlist;
 }
 
-module.exports = { neighborhoodForTitle, daypartForDate, chooseVideoPlaylist };
+
+const { choose } = require("./track-dj");
+const fs = require("node:fs");
+
+// Keep the full recording filename (including the edit/version) as the
+// identity. An approximate artist/title match cannot establish video tempo.
+function recordingKey(value) {
+  return String(value || "").split(/[\\/]/).pop().normalize("NFKC").toLowerCase()
+    .replace(/\.(?:mp4|m4v|mkv|mov|webm|avi)$/i, "").trim();
+}
+
+function readVideoProfiles(filename) {
+  const index = new Map();
+  const ambiguous = new Set();
+  try {
+    if (!fs.existsSync(filename)) return index;
+    const rows = JSON.parse(fs.readFileSync(filename, "utf8"));
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const key = recordingKey(row.file);
+      if (!key || ambiguous.has(key)) continue;
+      if (index.has(key)) { index.delete(key); ambiguous.add(key); continue; }
+      index.set(key, row);
+    }
+  } catch (error) { console.warn("[video-programming] profile load failed:", error.message); }
+  return index;
+}
+
+const ROLE_ENERGY = { slow: 1, smooth: 2, day: 3, nostalgia: 3, party: 4 };
+
+function videoProfile(clip, profiles) {
+  const identity = recordingKey(clip.fileName || clip.title);
+  const verified = profiles.get(identity);
+  const title = String(clip.fileName || clip.title || "").replace(/\.(?:mp4|m4v|mkv|mov|webm|avi)$/i, "");
+  const separator = title.indexOf(" - ");
+  const artist = (clip.artist || (separator > 0 ? title.slice(0, separator) : "")).trim().toLowerCase();
+  const name = (separator > 0 ? title.slice(separator + 3) : clip.title || title)
+    .replace(/\s*\((?:clean|dirty|explicit|radio edit)\)\s*$/i, "").trim().toLowerCase();
+  const primary = neighborhoodForTitle(clip.playlistTitle);
+  const names = new Set([primary?.name, ...(Array.isArray(verified?.neighborhoods) ?
+    verified.neighborhoods.map(n => neighborhoodForTitle(n)?.name) : [])].filter(Boolean));
+  const era = Number(verified?.era) || 0;
+  if (names.has("Throwback Hits")) {
+    if (era === 1990) names.add("90s Hits");
+    if (era === 2000) names.add("2000s Hits");
+  }
+  if (names.has("Ultimate Slow Jams")) {
+    if (era === 1990) names.add("90s Slow Jams");
+    if (era === 2000) names.add("2000s Slow Jams");
+    if (era >= 2010) names.add("2010–2026 Slow Jams");
+  }
+  const bpm = Number(verified?.bpm);
+  return {
+    key: String(clip.ratingKey), artist: artist || "unknown:" + clip.ratingKey,
+    title: name, family: primary?.family || "unknown", primary: primary?.name || "",
+    neighborhoods: [...names], era,
+    energy: ROLE_ENERGY[primary?.family] || 0, bpm: bpm >= 40 && bpm <= 240 ? bpm : 0,
+    genre: [], groove: [], mood: primary ? [primary.family] : [], rating: 0,
+    clip,
+  };
+}
+
+function tempoGap(a, b) {
+  if (!a || !b) return null;
+  // Half/double-time representations of the same rhythmic pulse are comparable.
+  return Math.min(Math.abs(a-b)/a, Math.abs(a-b*2)/a, Math.abs(a-b/2)/a);
+}
+
+function videoAffinity(a, b, pivot = false, relaxed = false) {
+  const same = a.primary && a.primary === b.primary;
+  const shared = a.neighborhoods.some(n => b.neighborhoods.includes(n));
+  const sameFamily = a.family !== "unknown" && a.family === b.family;
+  const energyGap = a.energy && b.energy ? Math.abs(a.energy-b.energy) : 0;
+  const bpmGap = tempoGap(a.bpm,b.bpm);
+  if (energyGap > 1 || (bpmGap !== null && bpmGap > (relaxed && (same || sameFamily || shared) ? 0.35 : 0.18))) return null;
+  if (!same && !shared && !sameFamily && (!a.energy || !b.energy || (!pivot && bpmGap === null) || (bpmGap !== null && bpmGap > 0.10))) return null;
+  return (same ? (pivot ? 1 : 8) : 0) + (shared ? 4 : 0) + (sameFamily ? 4 : 0) +
+    (bpmGap === null ? 0 : 5 - 20*bpmGap) - 2*energyGap + (pivot && !same ? 4 : 0);
+}
+
+async function chooseVideoTrack({ clips, current, history = [], profiles = new Map(), records = {},
+  date = new Date(), skips = 0, skipThreshold = 2, pick, random = Math.random }) {
+  const seed = videoProfile(current, profiles);
+  const recent = history.map(clip => videoProfile(clip, profiles));
+  const program = daypartForDate(date);
+  const settled = recent.length >= 3 && recent.slice(-3).every(song => song.family === seed.family);
+  const programFit = song => (program.weights[song.primary] || 0) * (settled ? 0.85 : 0.5);
+  for (const relaxed of [false, true]) {
+    const fitFor = (a,b) => {
+      const fit = videoAffinity(a,b,skips >= skipThreshold,relaxed);
+      if (fit === null) return null;
+      return fit + (settled && a.primary !== b.primary && programFit(b) > programFit(a) ? 3 : 0);
+    };
+    // Overlapping Plex playlists must not give a recording duplicate lottery tickets.
+    const candidates = new Map();
+    for (const clip of clips) {
+      if (!neighborhoodForTitle(clip.playlistTitle)) continue;
+      const song = videoProfile(clip, profiles);
+      const fit = fitFor(seed,song);
+      if (fit === null) continue;
+      const score = fit + programFit(song);
+      const previous = candidates.get(song.key);
+      if (!previous || score > previous.score) candidates.set(song.key, { song, score });
+    }
+    const options = {
+      songs: [...candidates.values()].map(c => c.song), current: seed, history: recent,
+      mode: program.label, hour: date.getHours(), records, skips, skipThreshold,
+      fitFor, programFit, random,
+    };
+    // Relax repeat avoidance first. Only if no compatible video remains,
+    // tolerate a wider tempo gap within the same curated musical role.
+    for (const limits of [{}, { historyLimit: 6, artistLimit: 1 }, {
+      historyLimit: 0, artistLimit: 0, avoidCurrentArtist: false,
+    }]) {
+      if (skips >= skipThreshold) {
+        const alternatives = options.songs.filter(song => song.primary !== seed.primary);
+        const pivot = await choose({ ...options, ...limits, songs: alternatives }, pick);
+        if (pivot) return { clip: pivot.song.clip, method: pivot.method };
+      }
+      const result = await choose({ ...options, ...limits }, pick);
+      if (result) return { clip: result.song.clip, method: result.method };
+    }
+  }
+  return null;
+}
+
+module.exports = { neighborhoodForTitle, daypartForDate, chooseVideoPlaylist,
+  readVideoProfiles, videoProfile, tempoGap, videoAffinity, chooseVideoTrack };
+

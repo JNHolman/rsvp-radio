@@ -70,26 +70,29 @@ function affinity(a,b) {
     3 * Number(genres) + 2 * Math.min(2,groove) + mood - 2 * jump - 2 * gap;
 }
 
-function shortlist({ songs, current, history, mode, hour, records, skips, random = Math.random }) {
-  const recent = history.slice(-24);
-  const artists = new Set([...recent.slice(-4),current].map(t => t.artist));
+function shortlist({ songs, current, history, mode, hour, records, skips, random = Math.random,
+  fitFor = affinity, programFit = song => daypartFit(song,mode,hour),
+  historyLimit = 24, artistLimit = 4, avoidCurrentArtist = true, skipThreshold = 2 }) {
+  const recent = historyLimit ? history.slice(-historyLimit) : [];
+  const artists = new Set([...(artistLimit ? recent.slice(-artistLimit) : []), ...(avoidCurrentArtist ? [current] : [])].map(t => t.artist));
   const blocked = new Set([...recent,current].map(t => t.key));
   const steady = recent.slice(-4).filter(t => t.family === current.family).length;
   const ranked = [];
   for (const song of songs) {
     if (blocked.has(song.key) || artists.has(song.artist) ||
+        (current.artist === song.artist && current.title === song.title) ||
         recent.some(t => t.artist === song.artist && t.title === song.title)) continue;
     const stats = records[song.key] || {};
     if (stats.strikes >= 5) continue;
-    const fit = affinity(current,song);
+    const fit = fitFor(current,song);
     if (fit === null) continue;
     const continuity = history.slice(-3).filter(t => common(t.neighborhoods,song.neighborhoods)).length;
     const penalty = 3 * (stats.strikes || 0) + (stats.softStrikes || 0);
     const familiar = Math.min(2,Math.log1p(stats.plays || 0)) + song.rating / 10;
-    const pivot = skips >= 2 && history.slice(-2).every(t => !common(t.neighborhoods,song.neighborhoods));
-    const bridge = song.family !== current.family && steady >= 3 && daypartFit(song,mode,hour) > daypartFit(current,mode,hour);
-    const score = fit + daypartFit(song,mode,hour) + (bridge ? 3 : 0) + familiar - penalty +
-      (skips >= 2 ? (pivot ? 3 : -continuity) : continuity) + 4 * random();
+    const pivot = skips >= skipThreshold && history.slice(-2).every(t => !common(t.neighborhoods,song.neighborhoods));
+    const bridge = song.family !== current.family && steady >= 3 && programFit(song) > programFit(current);
+    const score = fit + programFit(song) + (bridge ? 3 : 0) + familiar - penalty +
+      (skips >= skipThreshold ? (pivot ? 3 : -continuity) : continuity) + 4 * random();
     ranked.push({ song, score, fit, penalty });
   }
   ranked.sort((a,b) => b.score - a.score);
@@ -100,11 +103,11 @@ async function choose(options, pick) {
   const rows = shortlist(options);
   if (!rows.length) return null;
   const fallback = { song:rows[0].song, method:"local" };
-  if (!pick || rows.length === 1 || options.skips < 2) return fallback;
+  if (!pick || rows.length === 1 || options.skips < (options.skipThreshold ?? 2)) return fallback;
   // The model receives anonymous musical features, never media paths or listener identifiers.
   const features = song => ({
     era:song.era, family:song.family, neighborhoods:song.neighborhoods,
-    energy:song.energy || null, mood:song.mood.slice(0,6), groove:song.groove.slice(0,6),
+    energy:song.energy || null, ...(song.bpm ? { bpm:song.bpm } : {}), mood:song.mood.slice(0,6), groove:song.groove.slice(0,6),
   });
   const candidates = rows.map(({song, fit, penalty},i) => ({
     id:String(i+1), ...features(song), fit, penalty,

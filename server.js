@@ -863,19 +863,65 @@ async function fetchVideoPlaylistItems(playlistKey) {
     if (!r.ok) return [];
     const xml = await r.text();
     const out = [];
-    const re = /<Video\b([^>]*?)>/gi;
+    const re = /<Video\b([^>]*?)(?:\/>|>([\s\S]*?)<\/Video>)/gi;
     let m;
     while ((m = re.exec(xml)) !== null) {
       const attrs = m[1];
       const keyM   = /ratingKey="(\d+)"/i.exec(attrs);
       const titleM = /\btitle="([^"]*)"/i.exec(attrs);
-      if (keyM) out.push({ ratingKey: keyM[1], title: titleM ? _xmlDecodeAttr(titleM[1]) : keyM[1] });
+      if (keyM) {
+        const file = /<Part\b[^>]*\bfile="([^"]*)"/i.exec(m[2] || "");
+        const fileName = file ? _xmlDecodeAttr(file[1]).split(/[\\/]/).pop() : "";
+        const title = titleM ? _xmlDecodeAttr(titleM[1]) : keyM[1];
+        out.push({ ratingKey: keyM[1], title, ...(fileName ? { fileName } : {}) });
+      }
     }
     return out;
   } catch (e) {
     console.warn("[video-mode] fetchVideoPlaylistItems failed:", e.message);
     return [];
   }
+}
+
+// Cache curated video playlists while playback is active. Advancing a clip
+// uses the cache rather than making the kiosk wait for a full Plex scan.
+const _videoProfilePath = process.env.VIDEO_PROFILE_PATH || path.join(__dirname, "data", "video-profiles.json");
+let _videoProfiles = videoProgramming.readVideoProfiles(_videoProfilePath);
+let _videoCatalog = new Map();
+let _videoCatalogExpires = 0;
+let _videoCatalogLoading = null;
+
+function _rememberVideoPlaylist(playlist, clips) {
+  const prepared = clips.map(c => ({ ...c, playlistKey: String(playlist.ratingKey), playlistTitle: playlist.title }));
+  if (videoProgramming.neighborhoodForTitle(playlist.title) && prepared.length) {
+    _videoCatalog.set(String(playlist.ratingKey), prepared);
+  }
+  return prepared;
+}
+
+function _warmVideoCatalog() {
+  if (_videoCatalogLoading || Date.now() < _videoCatalogExpires) return;
+  _videoCatalogLoading = (async () => {
+    const playlists = (await fetchVideoPlaylists()).filter(p => videoProgramming.neighborhoodForTitle(p.title));
+    const refreshed = new Map();
+    for (let i = 0; i < playlists.length; i += 4) {
+      const batch = playlists.slice(i,i+4);
+      const items = await Promise.all(batch.map(p => fetchVideoPlaylistItems(p.ratingKey)));
+      batch.forEach((p,j) => {
+        const prepared = items[j].map(c => ({ ...c, playlistKey: String(p.ratingKey), playlistTitle: p.title }));
+        if (prepared.length) {
+          refreshed.set(String(p.ratingKey), prepared);
+          _videoCatalog.set(String(p.ratingKey), prepared);
+        }
+      });
+    }
+    if (refreshed.size) _videoCatalog = refreshed;
+    _videoProfiles = videoProgramming.readVideoProfiles(_videoProfilePath);
+    _videoCatalogExpires = Date.now() + (refreshed.size ? 30 * 60 * 1000 : 60 * 1000);
+  })().catch(error => {
+    _videoCatalogExpires = Date.now() + 60 * 1000;
+    console.warn("[video-programming] catalog refresh failed:", error.message);
+  }).finally(() => { _videoCatalogLoading = null; });
 }
 
 async function _plexampStateDirect() {
@@ -1049,7 +1095,16 @@ async function enterVideoMode(playlistKey, {
   const playlist = playlists.find(p => p.ratingKey === String(playlistKey));
   if (!playlist || !clips.length) return { ok: false, reason: "empty_or_unreadable_playlist" };
   const title = playlist.title;
-  const selected = ratingKey ? clips.findIndex(c => c.ratingKey === ratingKey) : selectedIndex;
+  let selected = ratingKey ? clips.findIndex(c => c.ratingKey === ratingKey) : selectedIndex;
+  if (autoProgram && selected === null && !resumeQueue) {
+    const records = videoSkipTracker.snapshot();
+    const eligible = clips.map((clip,index) => ({ clip,index }))
+      .filter(({clip}) => (records[clip.ratingKey]?.strikes || 0) < 5);
+    if (!eligible.length) return { ok: false, reason: "no_eligible_videos" };
+    const alternatives = eligible.filter(({clip}) => clip.ratingKey !== previous.clips[previous.index]?.ratingKey);
+    const choices = alternatives.length ? alternatives : eligible;
+    selected = choices[Math.floor(Math.random() * choices.length)].index;
+  }
   if (selected !== null && (!Number.isInteger(selected) || selected < 0 || selected >= clips.length)) return { ok: false, reason: "invalid_clip" };
 
   const roomMode = _isManualActive() ? _manualMode.mode : blockModeForNow();
@@ -1096,19 +1151,24 @@ async function enterVideoMode(playlistKey, {
   const savedIndex = resumeQueue ? previous.index : undefined;
   const startIndex = selected ?? (Number.isInteger(savedIndex) && savedIndex >= 0 && savedIndex < clips.length ? savedIndex : 0);
   const positionMs = resumeQueue && selected === null ? previous.positionMs || 0 : 0;
+  const useAuto = resumeQueue ? !!previous.autoProgram :
+    autoProgram && previous.adaptive !== false && !!videoProgramming.neighborhoodForTitle(title);
+  const prepared = resumeQueue ? clips : _rememberVideoPlaylist(playlist, clips);
+  const playbackQueue = useAuto && !resumeQueue ? [prepared[startIndex]] : prepared;
   const manualUntil = 0;
   _videoMode = {
-    active: true, playlistKey: String(playlistKey), playlistTitle: title, clips,
-    index: startIndex, mode: playlistMode, startedAt: videoEvent.nextVideoStart(previous.startedAt),
+    active: true, playlistKey: prepared[startIndex]?.playlistKey || String(playlistKey), playlistTitle: prepared[startIndex]?.playlistTitle || title, clips: playbackQueue,
+    index: useAuto && !resumeQueue ? 0 : startIndex, mode: _videoPlaylistMode(prepared[startIndex]?.playlistTitle) || playlistMode, startedAt: videoEvent.nextVideoStart(previous.startedAt),
     paused: false, manualUntil, positionMs,
     durationMs: resumeQueue && selected === null ? previous.durationMs || 0 : 0,
     repeat: previous.repeat || "all", shuffle: !!previous.shuffle, adaptive: previous.adaptive !== false,
-    autoProgram: resumeQueue ? selectedIndex === null && !!previous.autoProgram : autoProgram,
+    autoProgram: useAuto,
   };
   _videoSkipPressure = { count: 0, lastAt: 0 };
   _videoProgressAt = 0;
   _videoSeek = null;
   if (_videoMode.shuffle && !resumeQueue) _shuffleVideoUpcoming();
+  if (_videoMode.autoProgram) _warmVideoCatalog();
   _videoQueueRevision++;
   _roomOwner = "tv";
   _wasVideoMode = true;
@@ -1117,7 +1177,7 @@ async function enterVideoMode(playlistKey, {
   _bumpVideoHandoffToken();
   _persistRuntimeState();
   console.log(`[video-mode] ON -> "${title}" (${clips.length} clips), lights=${_videoMode.mode}${manualUntil ? `, manual-until=${new Date(manualUntil).toISOString()}` : ""}`);
-  return { ok: true, clips: clips.length, title, mode: _videoMode.mode, manualUntil };
+  return { ok: true, clips: _videoMode.clips.length, title: _videoMode.playlistTitle, mode: _videoMode.mode, manualUntil };
   } finally {
     _videoTransitionInFlight = false;
   }
@@ -1147,6 +1207,12 @@ function _shuffleVideoUpcoming() {
 
 function _selectVideoIndex(index) {
   _videoMode.index = index;
+  const clip = _videoMode.clips[index];
+  if (clip?.playlistTitle && clip?.playlistKey) {
+    _videoMode.playlistTitle = clip.playlistTitle;
+    _videoMode.playlistKey = clip.playlistKey;
+    _videoMode.mode = _videoPlaylistMode(clip.playlistTitle) || _videoMode.mode;
+  }
   _videoMode.startedAt = videoEvent.nextVideoStart(_videoMode.startedAt);
   _videoMode.paused = false;
   _videoMode.positionMs = 0;
@@ -1159,37 +1225,26 @@ function _selectVideoIndex(index) {
   _persistRuntimeState();
 }
 
-function _steerVideoUpcoming() {
-  const next = _videoMode.index + 1;
-  const clips = _videoMode.clips;
-  if (next >= clips.length || clips[next].manual) return;
-  const eligible = clips.slice(next).map((clip, i) => ({ clip, i: next + i }))
-    .filter(({clip}) => !clip.manual);
-  if (eligible.length < 2) return;
-  const score = (clip) => _computeIntelligence(clip.ratingKey, null, videoSkipTracker).rating;
-  eligible.sort((a, b) => score(b.clip) - score(a.clip) || b.i - a.i);
-  const best = eligible[0].i;
-  [clips[next], clips[best]] = [clips[best], clips[next]];
-}
-
-async function _extendAutoVideoQueue() {
+async function _chooseAutoVideo() {
+  _warmVideoCatalog();
   const instance = videoEvent.activePlaybackId(_videoMode);
-  const canContinue = () => _videoMode.active && videoEvent.activePlaybackId(_videoMode) === instance;
-  const playlists = await fetchVideoPlaylists();
-  if (!canContinue()) return false;
-  const chosen = videoProgramming.chooseVideoPlaylist(playlists, {
-    currentKey: _videoMode.playlistKey, currentTitle: _videoMode.playlistTitle,
+  const current = _videoMode.clips[_videoMode.index];
+  if (!current) return null;
+  const withSource = clip => ({ ...clip,
+    playlistKey: clip.playlistKey || _videoMode.playlistKey,
+    playlistTitle: clip.playlistTitle || _videoMode.playlistTitle,
   });
-  if (!chosen) return false;
-  const clips = await fetchVideoPlaylistItems(chosen.ratingKey);
-  if (!canContinue() || !clips.length) return false;
-  _videoMode.clips = clips;
-  _videoMode.playlistKey = chosen.ratingKey;
-  _videoMode.playlistTitle = chosen.title;
-  _videoMode.mode = _videoPlaylistMode(chosen.title);
-  _videoMode.index = 0;
-  if (_videoMode.shuffle) _shuffleVideoUpcoming();
-  return true;
+  const result = await videoProgramming.chooseVideoTrack({
+    clips: [..._videoCatalog.values()].flat(),
+    current: withSource(current),
+    history: _videoMode.clips.slice(0, _videoMode.index).map(withSource),
+    profiles: _videoProfiles, records: videoSkipTracker.snapshot(),
+    skips: _videoSkipPressure.count, skipThreshold: cfg.SKIP_STEER_THRESHOLD,
+    pick: _lanePickFn,
+  });
+  if (!_videoMode.active || videoEvent.activePlaybackId(_videoMode) !== instance) return null;
+  if (result && _videoSkipPressure.count >= cfg.SKIP_STEER_THRESHOLD) _videoSkipPressure.count = 0;
+  return result?.clip || null;
 }
 
 let _videoAdvanceInFlight = false;
@@ -1205,28 +1260,36 @@ async function advanceVideoMode({ skipped = false } = {}) {
         if (skipped) videoSkipTracker.recordSkip(item, pct);
         else videoSkipTracker.recordPlay(item);
       } catch (_) {}
-      if (skipped && pct < 0.70 && _videoMode.adaptive && _automation.enabled) {
+      if (skipped && pct < 0.40 && _videoMode.autoProgram && _videoMode.adaptive && _automation.enabled) {
         const now = Date.now();
-        if (now - _videoSkipPressure.lastAt > 600000) _videoSkipPressure.count = 0;
+        if (now - _videoSkipPressure.lastAt > cfg.STEERING_SKIP_WINDOW_MS) _videoSkipPressure.count = 0;
         _videoSkipPressure.lastAt = now;
-        if (++_videoSkipPressure.count >= 2) {
-          _steerVideoUpcoming();
-          _videoSkipPressure.count = 0;
-        }
+        _videoSkipPressure.count++;
       } else _videoSkipPressure.count = 0;
     }
     let next = _videoMode.index + 1;
     if (!skipped && _videoMode.repeat === "one") next = _videoMode.index;
+
+    // A deliberate queued selection, repeat-one, and repeat-off override
+    // adaptive programming. Otherwise renew the next video at its boundary.
+    if ((_videoMode.repeat === "all" || (skipped && _videoMode.repeat === "one")) && _videoMode.autoProgram && _videoMode.adaptive &&
+        _automation.enabled && !_videoMode.clips[next]?.manual) {
+      const instance = videoEvent.activePlaybackId(_videoMode);
+      const chosen = await _chooseAutoVideo();
+      if (!_videoMode.active || videoEvent.activePlaybackId(_videoMode) !== instance) return;
+      if (chosen) {
+        const played = _videoMode.clips.slice(0, _videoMode.index + 1).slice(-48);
+        const manual = _videoMode.clips.slice(next).filter(clip => clip.manual);
+        _videoMode.clips = [...played, chosen, ...manual];
+        next = played.length;
+      }
+    }
     if (next >= _videoMode.clips.length) {
-      if (_videoMode.repeat === "off") {
+      if (_videoMode.repeat === "off" || (_videoMode.autoProgram && _videoMode.adaptive &&
+          (videoSkipTracker.getStatus(finished?.ratingKey)?.strikes || 0) >= 5)) {
         _videoMode.positionMs = 0;
         await exitVideoMode("admin-stop");
         return;
-      }
-      const instance = videoEvent.activePlaybackId(_videoMode);
-      if (_videoMode.repeat === "all" && _videoMode.autoProgram && _videoMode.adaptive && _automation.enabled) {
-        await _extendAutoVideoQueue();
-        if (!_videoMode.active || videoEvent.activePlaybackId(_videoMode) !== instance) return;
       }
       next = 0;
     }
@@ -1541,6 +1604,7 @@ async function pollSessions() {
     // While video mode is active, the SERVER owns video state. The only thing
     // that ends it is OUR Plexamp actually playing (the user started music).
     if (_videoMode.active) {
+      if (_videoMode.autoProgram && _videoMode.adaptive) _warmVideoCatalog();
       const directState = await _plexampStateDirect();
       if (!_radioTakeoverArmed) {
         if (directState === "paused" || directState === "stopped") {
@@ -2364,7 +2428,7 @@ app.post("/admin/video/queue", async (req, res) => {
       if (!_videoMode.active) {
         const result = await enterVideoMode(_videoMode.playlistKey, { resumeQueue: true, selectedIndex: index });
         if (!result.ok) return reject(409, result.reason);
-      } else { _videoMode.autoProgram = false; _selectVideoIndex(index); }
+      } else { _videoSkipPressure.count = 0; _selectVideoIndex(index); }
       return res.json({ ok: true });
     case "remove":
       if (!upcoming(index)) return reject(400, "not_upcoming");
@@ -2384,7 +2448,8 @@ app.post("/admin/video/queue", async (req, res) => {
       if (!/^\d+$/.test(key) || !/^\d+$/.test(ratingKey)) return reject(400, "invalid_clip");
       const playlists = await fetchVideoPlaylists();
       if (!playlists.some(p => p.ratingKey === key)) return reject(404, "video_playlist_not_found");
-      const clip = (await fetchVideoPlaylistItems(key)).find(c => c.ratingKey === ratingKey);
+      const list = playlists.find(p => p.ratingKey === key);
+      const clip = _rememberVideoPlaylist(list, await fetchVideoPlaylistItems(key)).find(c => c.ratingKey === ratingKey);
       if (!clip) return reject(404, "video_not_found");
       if (!valid()) return reject(409, "queue_changed_or_busy");
       clips.splice(body.action === "next" ? _videoMode.index + 1 : clips.length, 0, { ...clip, manual: true });
@@ -2401,7 +2466,6 @@ app.post("/admin/video/queue", async (req, res) => {
     }
     default: return reject(400, "invalid_action");
   }
-  if (body.action !== "settings") _videoMode.autoProgram = false;
   _videoQueueRevision++;
   _persistRuntimeState();
   res.json({ ok: true, revision: _videoQueueRevision });
@@ -2452,7 +2516,8 @@ app.get("/admin/video-playlists", async (_req, res) => {
 app.post("/admin/video/play/:playlistKey", async (req, res) => {
   const key = String(req.params.playlistKey || "");
   if (!/^\d+$/.test(key)) return res.status(400).json({ ok: false, error: "invalid_playlist_key" });
-  const r = await enterVideoMode(key, { ratingKey: String(req.body?.ratingKey || "") });
+  const ratingKey = String(req.body?.ratingKey || "");
+  const r = await enterVideoMode(key, { ratingKey, autoProgram: !!ratingKey });
   if (!r.ok) return res.status(400).json({ ok: false, error: r.reason });
   try { await pollSessions(); } catch (_) {}
   res.json({ ok: true, title: r.title, clips: r.clips, mode: r.mode, manualUntil: r.manualUntil });

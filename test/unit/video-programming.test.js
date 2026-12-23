@@ -47,3 +47,42 @@ test("Auto DJ selects a different suitable playlist and does not fall back to un
   }), null);
   assert.equal(chooseVideoPlaylist([playlist("3", "RAP Videos")], { date: at(20) }), null);
 });
+
+
+test("a chosen first video seeds compatible tempo and mood instead of forcing the day's program", async () => {
+  const { chooseVideoTrack } = require("../../intelligence/video-programming");
+  const clip = (ratingKey, fileName, playlistTitle) => ({ ratingKey, title: fileName, fileName, playlistTitle, playlistKey: "41" });
+  const seed = clip("1", "A - Slow (Dirty).mp4", "90s Slow Jams");
+  const smooth = clip("2", "B - Slow (Dirty).mp4", "2000s Slow Jams");
+  const fast = clip("3", "C - Party (Dirty).mp4", "Game Night");
+  const profiles = new Map([
+    ["a - slow (dirty)", { bpm: 70, era: 1990, neighborhoods: ["Slow Jams"] }],
+    ["b - slow (dirty)", { bpm: 72, era: 2000, neighborhoods: ["Slow Jams"] }],
+    ["c - party (dirty)", { bpm: 124, era: 2020, neighborhoods: ["Game Night"] }],
+  ]);
+  const result = await chooseVideoTrack({ clips: [seed, smooth, fast], current: seed, profiles, date: at(20), random: () => 0 });
+  assert.equal(result.clip.ratingKey, "2");
+});
+
+test("early skips steer toward another compatible neighborhood, exclude recent and exiled videos", async () => {
+  const { chooseVideoTrack } = require("../../intelligence/video-programming");
+  const v = (ratingKey, fileName, playlistTitle) => ({ ratingKey, title: fileName, fileName, playlistTitle, playlistKey: "41" });
+  const current = v("1", "A - Current.mp4", "Game Night");
+  const same = v("2", "B - Current.mp4", "Game Night");
+  const alternative = v("3", "C - Club.mp4", "Party / Club Rap");
+  const exiled = v("4", "D - Club.mp4", "Party / Club Rap");
+  const recent = v("5", "E - Club.mp4", "Party / Club Rap");
+  const profiles = new Map([current,same,alternative,exiled,recent].map(c =>
+    [c.fileName.replace(".mp4","").toLowerCase(), { bpm: 100, era: 2020 }]));
+  const result = await chooseVideoTrack({ clips: [current,same,alternative,exiled,recent],
+    current, history:[recent], profiles, records: { "4": { strikes: 5 } }, skips:2, date:at(20), random:()=>0 });
+  assert.equal(result.clip.ratingKey,"3");
+});
+
+test("tempo evidence requires the exact video edit and accepts half-time notation", () => {
+  const { videoProfile, tempoGap } = require("../../intelligence/video-programming");
+  const profiles = new Map([["a - song (dirty)", { bpm: 90, era: 2000, neighborhoods: ["Throwback Hits"] }]]);
+  assert.equal(videoProfile({ ratingKey:"1", fileName:"A - Song (Dirty).mp4", playlistTitle:"2000s Hits" },profiles).bpm,90);
+  assert.equal(videoProfile({ ratingKey:"2", fileName:"A - Song (Remix).mp4", playlistTitle:"2000s Hits" },profiles).bpm,0);
+  assert.equal(tempoGap(90,180),0);
+});

@@ -338,6 +338,25 @@ test("curated video titles have stable programming families and stale Radio IDs 
     assert.equal(queue.autoProgram, true);
     assert.ok(curated.some(([key]) => key === queue.playlistKey), "Auto DJ uses a curated video playlist");
     assert.ok(queue.daypart && queue.neighborhood);
+    const seeded = await fetch(server.baseUrl + "/admin/video/play/51", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ ratingKey:"202" }),
+    });
+    assert.equal(seeded.status,200);
+    let active = await (await fetch(server.baseUrl + "/admin/video/queue")).json();
+    assert.equal(active.autoProgram,true);
+    assert.deepEqual(active.clips.map(c => c.ratingKey),["202"], "selected video is the first adaptive seed");
+    await fetch(server.baseUrl + "/admin/video/next", { method:"POST" });
+    active = await (await fetch(server.baseUrl + "/admin/video/queue")).json();
+    assert.equal(active.clips[active.index].ratingKey,"201","next suitable video is selected at the boundary");
+    const add = await fetch(server.baseUrl + "/admin/video/queue", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ action:"next", revision:active.revision, playlistKey:"52", ratingKey:"202" }),
+    });
+    assert.equal(add.status,200);
+    await fetch(server.baseUrl + "/admin/video/next", { method:"POST" });
+    active = await (await fetch(server.baseUrl + "/admin/video/queue")).json();
+    assert.equal(active.clips[active.index].ratingKey,"202");
+    assert.equal(active.clips[active.index].manual,true);
+    assert.equal(active.autoProgram,true,"manual next wins without disabling adaptive continuation");
   } finally {
     await server.stop();
     srv.closeAllConnections();
