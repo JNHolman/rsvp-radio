@@ -59,11 +59,10 @@ function renderNow() {
   $("play").textContent = queue.active && !queue.paused ? "Pause" : "Play";
   $("play").disabled = busy || queue.transitioning || !queue.clips.length;
   for (const id of ["prev", "next", "stop"]) $(id).disabled = busy || !queue.active || queue.transitioning;
+  $("radio").setAttribute("aria-pressed", queue.owner === "radio");
+  $("tv").setAttribute("aria-pressed", queue.owner === "tv" && queue.active);
   $("radio").disabled = busy || queue.owner !== "tv" || queue.transitioning;
-  $("shuffle").setAttribute("aria-pressed", !!queue.shuffle);
-  $("adaptive").setAttribute("aria-pressed", queue.adaptive !== false);
-  $("repeat").textContent = "Repeat " + (queue.repeat || "all");
-  for (const id of ["shuffle", "repeat", "adaptive", "dj"]) $(id).disabled = busy || queue.transitioning;
+  $("tv").disabled = busy || !queue.owner || queue.transitioning || queue.active;
   $("queueTab").textContent = "Queue · " + queue.clips.length;
 }
 async function command(path, body = {}) {
@@ -81,12 +80,9 @@ async function command(path, body = {}) {
 }
 const transport = action => command("/admin/video/" + action);
 const edit = (action, extra = {}) => command("/admin/video/queue", { action, revision: queue.revision, ...extra });
-const settings = changes => edit("settings", { repeat: queue.repeat || "all", shuffle: !!queue.shuffle, adaptive: queue.adaptive !== false, ...changes });
 $("play").onclick = () => transport(queue.active && !queue.paused ? "pause" : "resume");
-for (const id of ["prev", "next", "stop", "radio", "dj"]) $(id).onclick = () => transport(id);
-$("shuffle").onclick = () => settings({ shuffle: !queue.shuffle });
-$("adaptive").onclick = () => settings({ adaptive: queue.adaptive === false });
-$("repeat").onclick = () => settings({ repeat: ({ all: "one", one: "off", off: "all" })[queue.repeat || "all"] });
+for (const id of ["prev", "next", "stop", "radio"]) $(id).onclick = () => transport(id);
+$("tv").onclick = () => transport("dj");
 $("seek").oninput = () => { dragging = true; $("elapsed").textContent = time(Number($("seek").value)); };
 $("seek").onchange = () => { const positionMs = Number($("seek").value); dragging = false; command("/admin/video/seek", { playbackId: queue.playbackId, positionMs }); };
 $("seek").onpointercancel = () => { dragging = false; };
@@ -117,7 +113,7 @@ function renderQueue() {
         control("↓", () => edit("move", { index, to: index + 1 }), index === queue.clips.length - 1),
         control("Remove", () => edit("remove", { index })),
       ] : [])])));
-  if (!queue.clips.length) list.textContent = "Start a playlist or DJ session.";
+  if (!queue.clips.length) list.textContent = "Select TV or choose a neighborhood."
 }
 function switchTab(next) {
   tab = next;
@@ -158,7 +154,7 @@ async function browse() {
     $("library").replaceChildren(...matches.map(({ clip, playlist }) => {
       const payload = { playlistKey: playlist.ratingKey, ratingKey: clip.ratingKey };
       return row(clip, playlist.title, [
-        control("Play", () => command("/admin/video/play/" + playlist.ratingKey, { ratingKey: clip.ratingKey })),
+        control("Play", () => command("/admin/video/play/" + playlist.ratingKey, { ratingKey: clip.ratingKey, autoProgram: true })),
         control("Play next", () => edit("next", payload)),
         control("+ Queue", () => edit("add", payload)),
       ]);
@@ -168,12 +164,12 @@ async function browse() {
 }
 function renderPlaylists() {
   $("playlists").replaceChildren(...playlists.map(p => {
-    const button = control(p.title, () => { selected = p.ratingKey; $("search").value = ""; renderPlaylists(); browse(); });
+    const button = control(p.title.replace(/^RSVP TV\s*[-–]\s*/i, ""), () => { selected = p.ratingKey; $("search").value = ""; renderPlaylists(); browse(); });
     button.setAttribute("aria-pressed", p.ratingKey === selected);
     return button;
   }));
 }
-$("playList").onclick = () => command("/admin/video/play/" + selected);
+$("playList").onclick = () => command("/admin/video/play/" + selected, { autoProgram: true });
 let searchTimer;
 $("search").oninput = () => { ++queryGeneration; clearTimeout(searchTimer); searchTimer = setTimeout(browse, 300); };
 $("art").onerror = () => { $("art").hidden = true; $("artFallback").hidden = false; };

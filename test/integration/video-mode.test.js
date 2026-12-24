@@ -332,12 +332,31 @@ test("curated video titles have stable programming families and stale Radio IDs 
       assert.equal(r.status, 200, title);
       assert.equal(body.mode, mode, title);
     }
+    const prior = await (await fetch(server.baseUrl + "/admin/video/queue")).json();
+    const legacy = await fetch(server.baseUrl + "/admin/video/queue", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "settings", revision: prior.revision, repeat: "off", shuffle: true, adaptive: false }),
+    });
+    assert.equal(legacy.status, 200);
     const auto = await fetch(server.baseUrl + "/admin/video/dj", { method: "POST" });
     assert.equal(auto.status, 200);
     const queue = await (await fetch(server.baseUrl + "/admin/video/queue")).json();
     assert.equal(queue.autoProgram, true);
+    assert.equal(queue.adaptive, true);
+    assert.equal(queue.repeat, "all");
+    assert.equal(queue.shuffle, false);
     assert.ok(curated.some(([key]) => key === queue.playlistKey), "Auto DJ uses a curated video playlist");
     assert.ok(queue.daypart && queue.neighborhood);
+    const neighborhood = await fetch(server.baseUrl + "/admin/video/play/51", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ autoProgram: true }),
+    });
+    assert.equal(neighborhood.status, 200);
+    const started = await (await fetch(server.baseUrl + "/admin/video/queue")).json();
+    assert.equal(started.autoProgram, true);
+    assert.equal(started.adaptive, true);
+    assert.equal(started.clips.length, 1);
+    assert.equal(started.playlistKey, "51");
     const seeded = await fetch(server.baseUrl + "/admin/video/play/51", {
       method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ ratingKey:"202" }),
     });

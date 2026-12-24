@@ -1168,7 +1168,7 @@ async function _completeRadioReturn() {
 }
 
 async function enterVideoMode(playlistKey, {
-  ratingKey = "", resumeQueue = false, selectedIndex = null, autoProgram = false,
+  ratingKey = "", resumeQueue = false, selectedIndex = null, autoProgram = false, adaptiveDefaults = false,
 } = {}) {
   if (_resumeInFlight || _radioReturn || _videoTransitionInFlight || _videoAdvanceInFlight) return { ok: false, reason: "handoff_in_progress" };
   _videoTransitionInFlight = true;
@@ -1238,7 +1238,7 @@ async function enterVideoMode(playlistKey, {
   const startIndex = selected ?? (Number.isInteger(savedIndex) && savedIndex >= 0 && savedIndex < clips.length ? savedIndex : 0);
   const positionMs = resumeQueue && selected === null ? previous.positionMs || 0 : 0;
   const useAuto = resumeQueue ? !!previous.autoProgram :
-    autoProgram && previous.adaptive !== false && !!videoProgramming.neighborhoodForTitle(title);
+    autoProgram && (adaptiveDefaults || previous.adaptive !== false) && !!videoProgramming.neighborhoodForTitle(title);
   const prepared = resumeQueue ? clips : _rememberVideoPlaylist(playlist, clips);
   const playbackQueue = useAuto && !resumeQueue ? [prepared[startIndex]] : prepared;
   const manualUntil = 0;
@@ -1247,7 +1247,9 @@ async function enterVideoMode(playlistKey, {
     index: useAuto && !resumeQueue ? 0 : startIndex, mode: _videoPlaylistMode(prepared[startIndex]?.playlistTitle) || playlistMode, startedAt: videoEvent.nextVideoStart(previous.startedAt),
     paused: false, manualUntil, positionMs,
     durationMs: resumeQueue && selected === null ? previous.durationMs || 0 : 0,
-    repeat: previous.repeat || "all", shuffle: !!previous.shuffle, adaptive: previous.adaptive !== false,
+    repeat: adaptiveDefaults ? "all" : previous.repeat || "all",
+    shuffle: adaptiveDefaults ? false : !!previous.shuffle,
+    adaptive: adaptiveDefaults || previous.adaptive !== false,
     autoProgram: useAuto,
   };
   _videoSkipPressure = { count: 0, lastAt: 0 };
@@ -2512,7 +2514,7 @@ app.post("/admin/video/dj", async (_req, res) => {
   const playlists = await fetchVideoPlaylists();
   const chosen = videoProgramming.chooseVideoPlaylist(playlists);
   if (!chosen) return res.status(404).json({ ok: false, error: "no_curated_video_neighborhoods" });
-  const result = await enterVideoMode(chosen.ratingKey, { autoProgram: true });
+  const result = await enterVideoMode(chosen.ratingKey, { autoProgram: true, adaptiveDefaults: true });
   if (!result.ok) return res.status(409).json({ ok: false, error: result.reason });
   res.json(result);
 });
@@ -2620,7 +2622,8 @@ app.post("/admin/video/play/:playlistKey", async (req, res) => {
   const key = String(req.params.playlistKey || "");
   if (!/^\d+$/.test(key)) return res.status(400).json({ ok: false, error: "invalid_playlist_key" });
   const ratingKey = String(req.body?.ratingKey || "");
-  const r = await enterVideoMode(key, { ratingKey, autoProgram: !!ratingKey });
+  const adaptiveDefaults = req.body?.autoProgram === true;
+  const r = await enterVideoMode(key, { ratingKey, autoProgram: adaptiveDefaults || !!ratingKey, adaptiveDefaults });
   if (!r.ok) return res.status(400).json({ ok: false, error: r.reason });
   try { await pollSessions(); } catch (_) {}
   res.json({ ok: true, title: r.title, clips: r.clips, mode: r.mode, manualUntil: r.manualUntil });
