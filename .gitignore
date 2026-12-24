@@ -13,3 +13,4 @@ data/*.tmp-*
 __pycache__/
 *.pyc
 data/neighborhoods.json
+data/video-media.json
