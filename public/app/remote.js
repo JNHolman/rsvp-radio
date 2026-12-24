@@ -99,7 +99,8 @@ function row(clip, subtitle, actions) {
   const label = document.createElement("div"); label.className = "label";
   const title = document.createElement("strong"); title.textContent = clip.title || "Untitled video";
   const detail = document.createElement("small"); detail.textContent = subtitle;
-  label.append(title, detail);
+  label.append(title);
+  if (subtitle) label.append(detail);
   const buttons = document.createElement("div"); buttons.className = "actions"; buttons.append(...actions);
   item.append(label, buttons); return item;
 }
@@ -141,7 +142,7 @@ async function renderQueue() {
   const previous = clips.slice(0, Math.max(0, index));
   $("history").hidden = !previous.length;
   $("historyTitle").textContent = "Previous videos (" + previous.length + ")";
-  $("historyList").replaceChildren(...previous.map((clip, i) => row(clip, "Earlier", [control("Play", () => edit("play", { index: i }))])));
+  $("historyList").replaceChildren(...previous.map((clip, i) => row(clip, "", [control("Play", () => edit("play", { index: i }))])).reverse());
   if (queue.active && upcoming.length) {
     try { const result = await api("/api/up-next"); draw(result.available ? result.tracks : []); } catch {}
   }
@@ -177,7 +178,8 @@ async function browse() {
       if (generation !== queryGeneration) return;
       for (const clip of await items(playlist.ratingKey)) {
         if (generation !== queryGeneration) return;
-        if (seen.has(clip.ratingKey) || (query && !clip.title.toLowerCase().includes(query))) continue;
+        const searchable = [clip.title, clip.artist, clip.fileName].filter(Boolean).join(" ").toLowerCase();
+        if (seen.has(clip.ratingKey) || (query && !query.split(/\s+/).every(word => searchable.includes(word)))) continue;
         seen.add(clip.ratingKey);
         matches.push({ clip, playlist });
       }
