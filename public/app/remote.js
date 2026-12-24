@@ -65,7 +65,7 @@ function renderNow() {
   $("tv").setAttribute("aria-pressed", queue.owner === "tv" && queue.active);
   $("radio").disabled = busy || queue.owner !== "tv" || queue.transitioning;
   $("tv").disabled = busy || !queue.owner || queue.transitioning || queue.active;
-  $("queueTab").textContent = "Queue · " + queue.clips.length;
+  $("queueTab").textContent = "Up Next · " + Math.max(0,queue.clips.length - (queue.index || 0) - 1);
 }
 async function command(path, body = {}) {
   if (busy) return;

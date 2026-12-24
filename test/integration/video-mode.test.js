@@ -9,7 +9,7 @@ const http   = require("node:http");
 const { startServer, makePublicDir } = require("../helpers/server-test-helper");
 function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
-function makeStub(extraPlaylists = "") {
+function makeStub(extraPlaylists = "", videoCount = 2) {
   const state = { plexampPlaying: false };
   const srv = http.createServer((req, res) => {
     const u = req.url || "";
@@ -24,6 +24,8 @@ function makeStub(extraPlaylists = "") {
     }
     if (u.startsWith("/playlists/") && u.includes("/items")) {
       res.writeHead(200, { "Content-Type": "application/xml" });
+      if (videoCount > 2) return res.end('<MediaContainer size="'+videoCount+'">'+Array.from({length:videoCount},(_,i)=>
+        '<Video ratingKey="'+(201+i)+'" title="Clip '+(201+i)+'"><Media><Part file="/tmp/Artist '+i+' - Track '+i+'.mp4"/></Media></Video>').join("")+'</MediaContainer>');
       return res.end(
         '<MediaContainer size="2">' +
         '<Video ratingKey="201" title="Clip One"><Media><Part file="/tmp/a.mp4"/></Media></Video>' +
@@ -357,7 +359,7 @@ test("curated video titles have stable programming families and stale Radio IDs 
     const started = await (await fetch(server.baseUrl + "/admin/video/queue")).json();
     assert.equal(started.autoProgram, true);
     assert.equal(started.adaptive, true);
-    assert.equal(started.clips.length, 1);
+    assert.ok(started.clips.length >= 1 && started.clips.length <= 2);
     assert.equal(started.playlistKey, "51");
     const seeded = await fetch(server.baseUrl + "/admin/video/play/51", {
       method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ ratingKey:"202" }),
@@ -365,7 +367,8 @@ test("curated video titles have stable programming families and stale Radio IDs 
     assert.equal(seeded.status,200);
     let active = await (await fetch(server.baseUrl + "/admin/video/queue")).json();
     assert.equal(active.autoProgram,true);
-    assert.deepEqual(active.clips.map(c => c.ratingKey),["202"], "selected video is the first adaptive seed");
+    assert.equal(active.clips[active.index].ratingKey,"202", "selected video is the first adaptive seed");
+    assert.equal(new Set(active.clips.map(c=>c.ratingKey)).size,active.clips.length,"no duplicate planned videos");
     await fetch(server.baseUrl + "/admin/video/next", { method:"POST" });
     active = await (await fetch(server.baseUrl + "/admin/video/queue")).json();
     assert.equal(active.clips[active.index].ratingKey,"201","next suitable video is selected at the boundary");
@@ -383,4 +386,41 @@ test("curated video titles have stable programming families and stale Radio IDs 
     srv.closeAllConnections();
     await new Promise(r => srv.close(r));
   }
+});
+
+test("TV plans four upcoming clips, exposes them to the shared overlay, and prioritizes manual next", async () => {
+  const { srv } = makeStub('<Playlist ratingKey="51" title="90s Hits" playlistType="video"/>', 9);
+  await new Promise(r => srv.listen(0,"127.0.0.1",r));
+  const base = "http://127.0.0.1:" + srv.address().port;
+  const server = await startServer({ PUBLIC_DIR: makePublicDir({withAssets:true}), PLEX_BASE:base,
+    PLEXAMP_BASE:base, PLEXAMP_CLIENT_IDENTIFIER:"video-queue-test", POLL_MS:"200" });
+  const post=(path,body={})=>fetch(server.baseUrl+path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const get=async()=> (await fetch(server.baseUrl+"/admin/video/queue")).json();
+  const filled=async()=>{
+    for(let i=0;i<30;i++){const q=await get();if(q.clips.length-q.index-1>=4)return q;await delay(100);}
+    assert.fail("TV queue did not fill");
+  };
+  try {
+    assert.equal((await post("/admin/video/play/51",{ratingKey:"201",autoProgram:true})).status,200);
+    let q=await filled();
+    assert.equal(q.clips[q.index].ratingKey,"201");
+    const next=q.clips.slice(q.index+1,q.index+5);
+    assert.equal(new Set([q.clips[q.index].ratingKey,...next.map(c=>c.ratingKey)]).size,5);
+    const overlay=await (await fetch(server.baseUrl+"/api/up-next")).json();
+    assert.equal(overlay.available,true);
+    assert.deepEqual(overlay.tracks.map(c=>c.ratingKey),next.map(c=>c.ratingKey));
+    assert.ok(overlay.tracks.every(c=>c.source==="dj"&&c.artist.startsWith("Artist")&&c.artUrl===""));
+    const manualKey=String([202,203,204,205,206,207,208,209].find(k=>!next.some(c=>c.ratingKey===String(k))));
+    assert.equal((await post("/admin/video/queue",{action:"next",revision:q.revision,playlistKey:"51",ratingKey:manualKey})).status,200);
+    q=await filled();
+    assert.equal(q.clips[q.index+1].ratingKey,manualKey);
+    assert.equal(q.clips[q.index+1].manual,true);
+    const manualOverlay=await (await fetch(server.baseUrl+"/api/up-next")).json();
+    assert.equal(manualOverlay.tracks[0].ratingKey,manualKey);
+    assert.equal(manualOverlay.tracks[0].source,"manual");
+    assert.equal((await post("/admin/video/next")).status,200);
+    q=await filled();
+    assert.equal(q.clips[q.index].ratingKey,manualKey);
+    assert.equal(new Set(q.clips.slice(q.index,q.index+5).map(c=>c.ratingKey)).size,5);
+  } finally { await server.stop(); srv.closeAllConnections(); await new Promise(r=>srv.close(r)); }
 });

@@ -7,9 +7,9 @@
   const fill = $("playFill"), elapsed = $("playElapsed"), duration = $("playDuration");
   const clock = $("localClock"), weatherTemp = $("weatherTemp"), weatherCondition = $("weatherCondition");
   const timeZone = "America/Kentucky/Louisville";
-  let lastRatingKey = "", visibleAudio = false, paused = true, baselineMs = 0, baselineAt = 0, lengthMs = 0;
+  let lastRatingKey = "", lastMediaType = "", lastQueueKey = "", visibleAudio = false, visibleQueue = false, paused = true, baselineMs = 0, baselineAt = 0, lengthMs = 0;
   let queueLoading = false, queueFetchedAt = 0;
-  let verifiedQueue = []; // Only items returned from the actual Plex play queue.
+  let verifiedQueue = []; // Only items returned from the active playback queue.
 
   function formatTime(ms) {
     const s = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
@@ -80,12 +80,12 @@
   }
 
   async function updateQueue(force = false) {
-    if (queueLoading || !visibleAudio) return;
+    if (queueLoading || !visibleQueue) return;
     const now = Date.now();
     if (!force && now - queueFetchedAt < 12000) return;
     queueLoading = true;
     queueFetchedAt = now;
-    const capturedKey = lastRatingKey;
+    const capturedKey = lastQueueKey;
     try {
       const ctrl = new AbortController();
       const timeout = setTimeout(() => ctrl.abort(), 4000);
@@ -94,12 +94,12 @@
       finally { clearTimeout(timeout); }
       if (!res.ok) throw new Error("Queue request failed");
       const payload = await res.json();
-      if (visibleAudio && capturedKey === lastRatingKey) {
+      if (visibleQueue && capturedKey === lastQueueKey) {
         verifiedQueue = payload.available && Array.isArray(payload.tracks) ? payload.tracks : [];
         renderQueue(payload);
       }
     } catch (_) {
-      if (visibleAudio && capturedKey === lastRatingKey) {
+      if (visibleQueue && capturedKey === lastQueueKey) {
         verifiedQueue = [];
         renderQueue({ available: false, tracks: [] });
       }
@@ -107,7 +107,7 @@
       queueLoading = false;
       // The track may have advanced while this previous queue request was
       // in flight; fetch the new queue without an extra polling-cycle wait.
-      if (visibleAudio && capturedKey !== lastRatingKey) updateQueue(true);
+      if (visibleQueue && capturedKey !== lastQueueKey) updateQueue(true);
     }
   }
 
@@ -118,6 +118,7 @@
     const playingAudio = m.type === "audio" && activeState;
     const activeVideo = m.type === "video" && activeState;
     visibleAudio = playingAudio;
+    visibleQueue = playingAudio || activeVideo;
 
     // Idle is background-only: no song/title/cover/progress/queue, logo,
     // clock, or weather. Audio paused still has a loaded song and retains its
@@ -125,9 +126,11 @@
     // The background artwork/light layer is never hidden by this state.
     document.querySelector(".stage")?.classList.toggle("radio-idle", !playingAudio && !activeVideo);
     progress.classList.toggle("on", playingAudio);
-    upNext.classList.toggle("on", playingAudio);
-    if (!playingAudio) {
+    upNext.classList.toggle("on", visibleQueue);
+    if (!visibleQueue) {
       lastRatingKey = "";
+      lastMediaType = "";
+      lastQueueKey = "";
       verifiedQueue = [];
       // Clear old metadata so nothing stale appears when music resumes.
       renderQueue({ available: false, tracks: [] });
@@ -139,10 +142,14 @@
     lengthMs = Math.max(0, Number(m.durationMs) || 0);
     updateProgress();
     const key = String(m.ratingKey || "");
-    if (key !== lastRatingKey) {
+    const queueKey = `${m.type}:${key}:${activeVideo ? m.playbackId || "" : ""}`;
+    if (queueKey !== lastQueueKey) {
+      const sameMedium = lastMediaType === m.type;
+      lastMediaType = m.type;
       lastRatingKey = key;
+      lastQueueKey = queueKey;
       queueFetchedAt = 0;
-      if (key && verifiedQueue[0]?.ratingKey === key) {
+      if (sameMedium && key && verifiedQueue[0]?.ratingKey === key) {
         // The previously verified next song is now playing: immediately
         // advance the known queue while requesting the authoritative update.
         // No guesses from the playlist; mismatches display a loading state.
@@ -151,7 +158,7 @@
       } else {
         verifiedQueue = [];
         renderQueue({ available: false, tracks: [] });
-        title.textContent = "Loading next song";
+        title.textContent = activeVideo ? "Loading next video" : "Loading next song";
       }
       updateQueue(true);
     }

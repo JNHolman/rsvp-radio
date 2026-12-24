@@ -831,6 +831,9 @@ let _videoMode = _savedVideoMode ? {
 };
 if (_videoMode.active) _wasVideoMode = true;
 let _videoQueueRevision = videoEvent.nextVideoStart();
+const VIDEO_UP_NEXT = 4;
+let _videoPlanInFlight = false, _videoPlanBackoff = { revision: 0, until: 0 };
+const _videoPlanOmit = new Set();
 let _videoSeek = null;
 let _videoSeekSequence = 0;
 let _videoProgressAt = 0;
@@ -1253,6 +1256,7 @@ async function enterVideoMode(playlistKey, {
     autoProgram: useAuto,
   };
   _videoSkipPressure = { count: 0, lastAt: 0 };
+  if (!resumeQueue) _videoPlanOmit.clear();
   _videoProgressAt = 0;
   _videoSeek = null;
   if (_videoMode.shuffle && !resumeQueue) _shuffleVideoUpcoming();
@@ -1294,6 +1298,11 @@ function _shuffleVideoUpcoming() {
 }
 
 function _selectVideoIndex(index) {
+  if (_videoMode.autoProgram && index > 48) {
+    const trim = index - 48;
+    _videoMode.clips = _videoMode.clips.slice(trim);
+    index -= trim;
+  }
   _videoMode.index = index;
   const clip = _videoMode.clips[index];
   if (clip?.playlistTitle && clip?.playlistKey) {
@@ -1313,19 +1322,77 @@ function _selectVideoIndex(index) {
   _persistRuntimeState();
 }
 
+function _withVideoSource(clip) {
+  return { ...clip, playlistKey: clip.playlistKey || _videoMode.playlistKey,
+    playlistTitle: clip.playlistTitle || _videoMode.playlistTitle };
+}
+
+function _discardVideoAutoFuture() {
+  if (!_videoMode.autoProgram) return;
+  const clips = _videoMode.clips;
+  const start = _videoMode.index + 1;
+  clips.splice(start, clips.length - start, ...clips.slice(start).filter(c => c.manual));
+}
+
+// Predict the next four clips locally using the same compatibility scorer.
+// Existing manual entries own their positions. Commit only against the same
+// playback/revision, so a remote edit or a handoff cannot be overwritten.
+async function _fillVideoQueue() {
+  const state = _videoMode;
+  if (_videoPlanInFlight || _videoCatalogLoading || _videoTransitionInFlight ||
+      _videoAdvanceInFlight || _radioReturn || !state.active || _roomOwner !== "tv" ||
+      !state.autoProgram || !state.adaptive || !_automation.enabled || state.repeat !== "all" ||
+      state.shuffle || !state.clips.length) return;
+  const needed = VIDEO_UP_NEXT - (state.clips.length - state.index - 1);
+  if (needed <= 0) return;
+  const revision = _videoQueueRevision;
+  if (_videoPlanBackoff.revision === revision && Date.now() < _videoPlanBackoff.until) return;
+  _videoPlanInFlight = true;
+  const valid = () => state === _videoMode && state.active && _roomOwner === "tv" &&
+    revision === _videoQueueRevision && !_videoAdvanceInFlight && !_videoTransitionInFlight && !_radioReturn;
+  try {
+    const catalog = [..._videoCatalog.values()].flat();
+    if (!catalog.length) return;
+    const sequence = state.clips.map(_withVideoSource);
+    const added = [];
+    const records = videoSkipTracker.snapshot();
+    for (let i = 0; i < needed && valid(); i++) {
+      const anchor = sequence.at(-1);
+      const exclude = new Set([...sequence.slice(-50).map(c => String(c.ratingKey)), ..._videoPlanOmit]);
+      const result = await videoProgramming.chooseVideoTrack({
+        clips: catalog.filter(c => !exclude.has(String(c.ratingKey))),
+        current: anchor, history: sequence.slice(0,-1),
+        profiles: _videoProfiles, records, skips: 0,
+        skipThreshold: cfg.SKIP_STEER_THRESHOLD,
+      });
+      if (!result?.clip) break;
+      const clip = { ...result.clip };
+      added.push(clip);
+      sequence.push(clip);
+    }
+    if (!valid()) return;
+    if (added.length) {
+      state.clips.push(...added);
+      _videoQueueRevision++;
+      _persistRuntimeState();
+    }
+    if (added.length < needed) _videoPlanBackoff = { revision: _videoQueueRevision, until: Date.now()+30000 };
+  } catch (error) {
+    console.warn("[video-programming] Up Next planning failed:", error.message);
+    _videoPlanBackoff = { revision, until: Date.now()+30000 };
+  } finally { _videoPlanInFlight = false; }
+}
+
 async function _chooseAutoVideo() {
   _warmVideoCatalog();
   const instance = videoEvent.activePlaybackId(_videoMode);
   const current = _videoMode.clips[_videoMode.index];
   if (!current) return null;
-  const withSource = clip => ({ ...clip,
-    playlistKey: clip.playlistKey || _videoMode.playlistKey,
-    playlistTitle: clip.playlistTitle || _videoMode.playlistTitle,
-  });
+  const manualKeys = new Set(_videoMode.clips.slice(_videoMode.index+1).filter(c=>c.manual).map(c=>String(c.ratingKey)));
   const result = await videoProgramming.chooseVideoTrack({
-    clips: [..._videoCatalog.values()].flat(),
-    current: withSource(current),
-    history: _videoMode.clips.slice(0, _videoMode.index).map(withSource),
+    clips: [..._videoCatalog.values()].flat().filter(c => !_videoPlanOmit.has(String(c.ratingKey)) && !manualKeys.has(String(c.ratingKey))),
+    current: _withVideoSource(current),
+    history: _videoMode.clips.slice(0, _videoMode.index).map(_withVideoSource),
     profiles: _videoProfiles, records: videoSkipTracker.snapshot(),
     skips: _videoSkipPressure.count, skipThreshold: cfg.SKIP_STEER_THRESHOLD,
     pick: _lanePickFn,
@@ -1361,7 +1428,8 @@ async function advanceVideoMode({ skipped = false } = {}) {
     // A deliberate queued selection, repeat-one, and repeat-off override
     // adaptive programming. Otherwise renew the next video at its boundary.
     if ((_videoMode.repeat === "all" || (skipped && _videoMode.repeat === "one")) && _videoMode.autoProgram && _videoMode.adaptive &&
-        _automation.enabled && !_videoMode.clips[next]?.manual) {
+        _automation.enabled && !_videoMode.clips[next]?.manual &&
+        (!_videoMode.clips[next] || _videoSkipPressure.count >= cfg.SKIP_STEER_THRESHOLD)) {
       const instance = videoEvent.activePlaybackId(_videoMode);
       const chosen = await _chooseAutoVideo();
       if (!_videoMode.active || videoEvent.activePlaybackId(_videoMode) !== instance) return;
@@ -1440,6 +1508,21 @@ async function exitVideoMode(reason) {
 // convention, or where Plex exposes the item as <Track> rather than <Video>)
 // falls back to the element's tag attributes — title and grandparentTitle —
 // so the card never shows a blank artist when Plex actually knows it.
+function _videoLabels(partFile, tagTitle = "", tagArtist = "") {
+  let artist = "", title = "", lookupTitle = "";
+  if (partFile) {
+    const base = partFile.replace(/^.*[\/\\]/, "").replace(/\.[^.]+$/, "");
+    const i = base.indexOf(" - ");
+    if (i !== -1) {
+      artist = base.slice(0,i).trim();
+      lookupTitle = base.slice(i+3).trim();
+      title = lookupTitle.replace(/(\s*\([^)]*\))+\s*$/, "").replace(/\s{2,}/g, " ").trim();
+    } else title = base;
+  }
+  return { artist: artist || tagArtist, title: title || tagTitle || "Video",
+    lookupTitle: lookupTitle || tagTitle || title };
+}
+
 async function _fetchVideoMeta(ratingKey) {
   try {
     const url = `${cfg.PLEX_BASE}/library/metadata/${encodeURIComponent(ratingKey)}?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}`;
@@ -1455,27 +1538,9 @@ async function _fetchVideoMeta(ratingKey) {
     const thumb     = attr(item, /\bthumb="([^"]*)"/i) || attr(item, /\bart="([^"]*)"/i);
     const partFile  = attr(xml, /<Part\b[^>]*\bfile="([^"]*)"/i);
 
-    // Filename-first parse.
-    let artist = "", title = "", lookupTitle = "";
-    if (partFile) {
-      const base = partFile.replace(/^.*[\/\\]/, "").replace(/\.[^.]+$/, "");
-      const i = base.indexOf(" - ");
-      if (i !== -1) {
-        artist = base.slice(0, i).trim();
-        lookupTitle = base.slice(i + 3).trim();
-        // strip trailing "(Clean)/(Dirty)/(Club)/..." tag(s) and collapse spaces
-        title  = base.slice(i + 3).trim().replace(/(\s*\([^)]*\))+\s*$/, "").replace(/\s{2,}/g, " ").trim();
-      } else {
-        title = base; // no "Artist - Title" convention — keep basename as title
-      }
-    }
-
-    // Tag fallbacks for anything the filename did not give us.
-    if (!artist) artist = tagArtist;
-    if (!title)  title  = tagTitle;
-
+    const labels = _videoLabels(partFile, tagTitle, tagArtist);
     const duration = parseInt(attr(xml, /<Part\b[^>]*\bduration="(\d+)"/i) || attr(item, /\bduration="(\d+)"/i) || "0", 10) || 0;
-    return { ratingKey: String(ratingKey), title: title || "Video", lookupTitle: lookupTitle || tagTitle || title, artist, thumb, duration };
+    return { ratingKey: String(ratingKey), ...labels, thumb, duration };
   } catch { return null; }
 }
 
@@ -1692,7 +1757,10 @@ async function pollSessions() {
     // While video mode is active, the SERVER owns video state. The only thing
     // that ends it is OUR Plexamp actually playing (the user started music).
     if (_videoMode.active) {
-      if (_videoMode.autoProgram && _videoMode.adaptive) _warmVideoCatalog();
+      if (_videoMode.autoProgram && _videoMode.adaptive) {
+        _warmVideoCatalog();
+        void _fillVideoQueue();
+      }
       const directState = await _plexampStateDirect();
       if (!_radioTakeoverArmed) {
         if (directState === "paused" || directState === "stopped") {
@@ -2192,9 +2260,27 @@ async function _loadUpNext(currentKey) {
   }
 }
 
+let _videoUpNextCache = { revision: 0, ready: false, tracks: [] };
+function _videoUpNext() {
+  const ready = trackDJ?.status()?.catalog === "ready";
+  if (_videoUpNextCache.revision === _videoQueueRevision && _videoUpNextCache.ready === ready)
+    return { available: true, reason: "", tracks: _videoUpNextCache.tracks };
+  const tracks = _videoMode.clips.slice(_videoMode.index+1,_videoMode.index+1+VIDEO_UP_NEXT).map(clip => {
+    const labels = _videoLabels(clip.fileName,clip.title);
+    const album = ready ? trackDJ.albumInfo(labels.artist,labels.lookupTitle) : null;
+    const art = album ? buildPlexArtUrl(album.thumb) : "";
+    return { ratingKey: String(clip.ratingKey), title: labels.title, artist: labels.artist,
+      album: album?.album || "", artUrl: art ? "/art?url="+encodeURIComponent(art) : "",
+      source: clip.manual ? "manual" : "dj" };
+  });
+  _videoUpNextCache = { revision: _videoQueueRevision, ready, tracks };
+  return { available: true, reason: "", tracks };
+}
+
 app.get("/api/up-next", async (_req, res) => {
-  await refreshPlexampIdentity();
   res.setHeader("Cache-Control", "no-store");
+  if (_roomOwner === "tv" && _videoMode.active) return res.json(_videoUpNext());
+  await refreshPlexampIdentity();
   if (lastState.media?.type !== "audio" ||
       !["playing", "paused"].includes(lastState.media?.playerState)) {
     return res.json(_queueUnavailable("not_playing"));
@@ -2543,12 +2629,14 @@ app.post("/admin/video/queue", async (req, res) => {
       return res.json({ ok: true });
     case "remove":
       if (!upcoming(index)) return reject(400, "not_upcoming");
+      if (_videoMode.autoProgram) _videoPlanOmit.add(String(clips[index].ratingKey));
       clips.splice(index, 1);
       break;
     case "move":
       if (!upcoming(index) || !upcoming(body.to)) return reject(400, "not_upcoming");
       const [moved] = clips.splice(index, 1);
       clips.splice(body.to, 0, { ...moved, manual: true });
+      _discardVideoAutoFuture();
       break;
     case "next":
     case "add": {
@@ -2563,6 +2651,7 @@ app.post("/admin/video/queue", async (req, res) => {
       const clip = _rememberVideoPlaylist(list, await fetchVideoPlaylistItems(key)).find(c => c.ratingKey === ratingKey);
       if (!clip) return reject(404, "video_not_found");
       if (!valid()) return reject(409, "queue_changed_or_busy");
+      _discardVideoAutoFuture();
       clips.splice(body.action === "next" ? _videoMode.index + 1 : clips.length, 0, { ...clip, manual: true });
       break;
     }
