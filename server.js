@@ -1519,7 +1519,7 @@ function _videoPresentation(labels, file) {
   const art = local && !/www\.|https?:\/\/|\.com\b/i.test(local.album || "") ? buildPlexArtUrl(local.thumb) : "";
   if (art) return {...local,artUrl:"/art?url="+encodeURIComponent(art)};
   const external = process.env.RSVP_INTEGRATION_TEST === "1" ? null : _externalVideoMetadata.find(labels);
-  return external ? {...external,artUrl:"/video-cover/"+external.releaseGroup} : null;
+  return external ? {...external,artUrl:external.artwork ? "/video-art?url="+encodeURIComponent(external.artwork) : "/video-cover/"+external.releaseGroup} : null;
 }
 
 async function _fetchVideoMeta(ratingKey) {
@@ -3207,6 +3207,13 @@ app.get("/video-cover/:group", (req,res) => {
   if (!videoMedia.UUID.test(req.params.group)) return res.status(400).end();
   res.setHeader("Cache-Control","private, max-age=3600");
   res.redirect(302,"https://coverartarchive.org/release-group/"+req.params.group+"/front-250");
+});
+// Public cover images only; never proxy Apple audio/preview URLs.
+app.get("/video-art", (req,res) => {
+  const url=videoMedia.appleArtUrl(req.query.url);
+  if (!url) return res.status(400).end();
+  res.setHeader("Cache-Control","private, max-age=3600");
+  res.redirect(302,url);
 });
 app.get("/art", async (req, res) => {
   const rawUrl = req.query.url;

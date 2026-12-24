@@ -42,7 +42,7 @@
       weatherCondition.textContent = "WEATHER UNAVAILABLE";
     }
   }
-  const safeArt = (url) => typeof url === "string" && (url.startsWith("/art?") || /^\/video-cover\/[0-9a-f-]{36}$/i.test(url)) ? url : "";
+  const safeArt = (url) => typeof url === "string" && (url.startsWith("/art?") || url.startsWith("/video-art?url=") || /^\/video-cover\/[0-9a-f-]{36}$/i.test(url)) ? url : "";
 
   function renderQueue(payload) {
     const tracks = Array.isArray(payload?.tracks) ? payload.tracks : [];

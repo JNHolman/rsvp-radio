@@ -4,7 +4,7 @@ const assert=require("node:assert/strict");
 const fs=require("node:fs");
 const os=require("node:os");
 const path=require("node:path");
-const {labelsForVideo,readVideoMediaManifest,resolveRecording,createExternalMetadata}=require("../../intelligence/video-media");
+const {labelsForVideo,readVideoMediaManifest,resolveRecording,resolveAppleRecording,appleArtUrl,createExternalMetadata}=require("../../intelligence/video-media");
 const group="3736f131-4c94-3df6-8c73-54c80d6f7de8";
 test("presentation removes pool flags but preserves meaningful title parentheses and remixes",()=>{
   assert.deepEqual(labelsForVideo("/mnt/video/Artist - Song (Remix) (Dirty).mp4"),{artist:"Artist",title:"Song (Remix)",lookupTitle:"Song (Remix)"});
@@ -40,12 +40,41 @@ test("public artwork resolver rejects wrong artists, remixes, compilations and c
 test("external music metadata runs one nonblocking lookup and caches repeated requests",async()=>{
   const calls=[];
   const lookup=createExternalMetadata({fetchImpl:async(url,opts)=>{
-    calls.push(url.toString());assert.match(opts.headers["User-Agent"],/RSVP-Radio/);
+    calls.push(url.toString());
+    if(url.hostname==="itunes.apple.com") return {ok:true,json:async()=>({results:[]})};
+    assert.match(opts.headers["User-Agent"],/RSVP-Radio/);
     return {ok:true,json:async()=>({recordings:[{title:"Song","artist-credit":[{name:"Artist"}],releases:[{status:"Official","release-group":{id:group,title:"Album","primary-type":"Album"}}]}]})};
   }});
   const labels=labelsForVideo("Artist - Song (Dirty).mp4");
   assert.equal(lookup.find(labels),null);assert.equal(lookup.find(labels),null);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(lookup.find(labels).album,"Album");
+  assert.equal(calls.length,2);
+});
+
+test("Apple metadata matches the five observed videos and rejects artist, remix and unsafe art mismatches",()=>{
+  const cases=[["Ari Lennox - Pressure (Dirty).mp4",[{"artistName":"Ari Lennox","trackName":"Pressure","collectionName":"Pressure - Single","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"},{"artistName":"Ari Lennox","trackName":"Pressure","collectionName":"age/sex/location","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"},{"artistName":"Smooth Jazz All Stars","trackName":"Pressure (Instrumental)","collectionName":"Other","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"}],"age/sex/location"],["Usher ft. Summer Walker and 21 Savage - Good Good (Dirty).mp4",[{"artistName":"USHER, Summer Walker & 21 Savage","trackName":"Good Good","collectionName":"Good Good - Single","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"},{"artistName":"USHER, Summer Walker & 21 Savage","trackName":"Good Good","collectionName":"COMING HOME","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"},{"artistName":"USHER, Summer Walker & 21 Savage","trackName":"Good Good","collectionName":"COMING HOME (Expanded Edition)","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"},{"artistName":"Ashanti","trackName":"Good Good","collectionName":"The Declaration","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"}],"COMING HOME"],["H.E.R. ft. Chris Brown - Come Through (Dirty).mp4",[{"artistName":"H.E.R.","trackName":"Come Through (feat. Chris Brown)","collectionName":"Come Through (feat. Chris Brown) - Single","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"},{"artistName":"H.E.R.","trackName":"Come Through (feat. Chris Brown)","collectionName":"Back of My Mind (Apple Music Edition)","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"}],"Back of My Mind (Apple Music Edition)"],["Usher - Nice And Slow '97 (Dirty).mp4",[{"artistName":"USHER","trackName":"Nice & Slow","collectionName":"My Way","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"},{"artistName":"USHER","trackName":"Nice & Slow (Radio Version)","collectionName":"My Way (25th Anniversary Edition)","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"}],"My Way"],["SZA - Good Days (Dirty).mp4",[{"artistName":"SZA","trackName":"Good Days","collectionName":"SOS","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"},{"artistName":"SZA","trackName":"Good Days","collectionName":"Good Days - Single","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"},{"artistName":"SZA","trackName":"Good Days","collectionName":"SOS Deluxe: LANA","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"}],"SOS"]];
+  for (const [filename,results,album] of cases) {
+    const r=resolveAppleRecording(results,labelsForVideo(filename));
+    assert.equal(r?.album,album,filename);
+    assert.match(r.artwork,/400x400bb\.jpg$/);
+  }
+  const row=cases[0][1][0];
+  const labels=labelsForVideo("Ari Lennox - Pressure (Dirty).mp4");
+  assert.equal(resolveAppleRecording([{...row,artistName:"Other"}],labels),null);
+  assert.equal(resolveAppleRecording([{...row,trackName:"Pressure (Remix)"}],labels),null);
+  assert.equal(resolveAppleRecording([{...row,artworkUrl100:"https://example.com/image/thumb/cover.jpg"}],labels),null);
+  assert.equal(appleArtUrl("https://is1-ssl.mzstatic.com/preview/audio.m4a"),"");
+  assert.equal(appleArtUrl("https://is1-ssl.mzstatic.com.evil.test/image/thumb/cover.jpg"),"");
+});
+test("Apple exact metadata is cached without MusicBrainz fallback",async()=>{
+  const calls=[];
+  const row={"artistName":"Ari Lennox","trackName":"Pressure","collectionName":"age/sex/location","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/a/cover.jpg/100x100bb.jpg"};
+  const lookup=createExternalMetadata({fetchImpl:async url=>{calls.push(url.toString());return {ok:true,json:async()=>({results:[row]})};}});
+  const labels=labelsForVideo("Ari Lennox - Pressure (Dirty).mp4");
+  assert.equal(lookup.find(labels),null);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(lookup.find(labels).album,"age/sex/location");
   assert.equal(calls.length,1);
+  assert.match(calls[0],/itunes\.apple\.com\/search/);
 });

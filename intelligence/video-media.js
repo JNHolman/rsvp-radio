@@ -79,8 +79,50 @@ function resolveRecording(recordings, labels) {
   return {title,album,releaseGroup};
 }
 
+// Apple Search returns public catalog metadata. Never request preview audio or
+// use a cover from a different artist or a different recording.
+function appleArtUrl(value) {
+  try {
+    const url=new URL(value);
+    if (url.protocol!=="https:" || !/^is\d+-ssl\.mzstatic\.com$/i.test(url.hostname) ||
+        url.port || url.username || url.password || !url.pathname.startsWith("/image/thumb/")) return "";
+    return url.href;
+  } catch (_) { return ""; }
+}
+const stripYear = value => cleanTitle(value).replace(/\s+['’]\d{2}\s*$/,"");
+const appleTitle = (value,artist) => titleKey(stripYear(value).replace(/\s*[([](?:feat\.?|ft\.?|featuring)\s+[^)\]]+[)\]]/ig,""),artist)
+  .replace(/\band\b/g,"").replace(/\s+/g," ").trim();
+function resolveAppleRecording(results,labels) {
+  const a=normal(lead(labels.artist)), t=appleTitle(labels.lookupTitle,a);
+  if (!a || !t) return null;
+  const matching=(results||[]).filter(rec=>{
+    if (rec.wrapperType && rec.wrapperType!=="track") return false;
+    const name=String(rec.artistName||"");
+    const first=name.split(/,\s+|\s+&\s+|\s+and\s+/i)[0];
+    return [name,first].some(x=>normal(x)===a) && appleTitle(rec.trackName,a)===t &&
+      typeof rec.collectionName==="string" && !!appleArtUrl(rec.artworkUrl100);
+  });
+  const original=matching.filter(rec=>!/(?:greatest hits|best of|the essential|anthology|compilation)/i.test(rec.collectionName));
+  const byAlbum=new Map();
+  for (const rec of original) {
+    const album=rec.collectionName;
+    const key=normal(album.replace(/\s*\((?:[^)]*(?:edition|deluxe|expanded|remastered)[^)]*)\)\s*$/i,""));
+    const rank=/-\s*(?:single|ep)$/i.test(album)?2:/\b(?:edition|deluxe|expanded|remastered|anniversary)\b/i.test(album)?1:0;
+    const old=byAlbum.get(key);
+    if (!old || rank<old.rank) byAlbum.set(key,{rec,rank});
+  }
+  const albumCandidates=[...byAlbum.values()].filter(x=>x.rank<2);
+  const baseAlbums=albumCandidates.filter(x=>x.rank===0);
+  const singles=[...byAlbum.values()].filter(x=>x.rank===2);
+  const picked=baseAlbums.length===1?baseAlbums[0]:albumCandidates.length===1?albumCandidates[0]:singles.length===1?singles[0]:null;
+  if (!picked) return null;
+  const rec=picked.rec;
+  return { title:stripYear(labels.lookupTitle), album:rec.collectionName.replace(/\s*-\s*Single$/i," (Single)"),
+    artwork:appleArtUrl(rec.artworkUrl100).replace(/\/100x100bb\.(jpg|png)$/i,"/400x400bb.$1") };
+}
+
 // Public recording metadata only: no audio, file paths or playback requests.
-// One in-flight lookup, one request per second maximum; errors are cached.
+// One in-flight lookup; respect the Apple Search API's approximate 20/min limit.
 function createExternalMetadata({fetchImpl=fetch,clock=Date.now}={}) {
   const cache = new Map();
   let busy=false,nextAt=0,revision=0;
@@ -92,16 +134,28 @@ function createExternalMetadata({fetchImpl=fetch,clock=Date.now}={}) {
     if (old && old.until>clock()) return old.value;
     if (busy || clock()<nextAt) return null;
     const quoted = x => '"' + String(x).replace(/["\\]/g, "\\$&") + '"';
-    const url=new URL("https://musicbrainz.org/ws/2/recording/");
-    url.searchParams.set("query","recording:"+quoted(title)+" AND artist:"+quoted(artist));
-    url.searchParams.set("fmt","json");url.searchParams.set("limit","25");
-    busy=true;nextAt=clock()+1100;
+    busy=true;nextAt=clock()+3100;
     void (async()=>{
+      // Apple has strong exact commercial-release coverage; MusicBrainz remains
+      // available when Apple returns no unambiguous matching recording.
+      const apple=new URL("https://itunes.apple.com/search");
+      apple.searchParams.set("term",artist+" "+stripYear(title));
+      apple.searchParams.set("entity","song");apple.searchParams.set("country","US");apple.searchParams.set("limit","12");
+      try {
+        const response=await fetchImpl(apple,{headers:{"Accept":"application/json"},signal:AbortSignal.timeout(7000),redirect:"error"});
+        if (response.ok) {
+          const result=resolveAppleRecording((await response.json()).results,labels);
+          if (result) return result;
+        }
+      } catch (_) {}
+      const url=new URL("https://musicbrainz.org/ws/2/recording/");
+      url.searchParams.set("query","recording:"+quoted(title)+" AND artist:"+quoted(artist));
+      url.searchParams.set("fmt","json");url.searchParams.set("limit","25");
       const response=await fetchImpl(url,{headers:{"User-Agent":"RSVP-Radio/1.0 (https://github.com/JNHolman/rsvp-radio)","Accept":"application/json"},signal:AbortSignal.timeout(5000),redirect:"error"});
       if (!response.ok) throw Error("metadata_http_"+response.status);
       const body=await response.json();
       return resolveRecording(body.recordings,labels);
-    })().then(value=>cache.set(key,{value,until:clock()+86400000}))
+    })().then(value=>cache.set(key,{value,until:clock()+(value?86400000:600000)}))
       .catch(()=>{cache.set(key,{value:null,until:clock()+600000});nextAt=Math.max(nextAt,clock()+60000);})
       .finally(()=>{busy=false;if(cache.size>512)cache.delete(cache.keys().next().value);revision++;});
     return null;
@@ -109,4 +163,4 @@ function createExternalMetadata({fetchImpl=fetch,clock=Date.now}={}) {
   return {find,revision:()=>revision};
 }
 
-module.exports={labelsForVideo,readVideoMediaManifest,resolveRecording,createExternalMetadata,UUID};
+module.exports={labelsForVideo,readVideoMediaManifest,resolveRecording,resolveAppleRecording,appleArtUrl,createExternalMetadata,UUID};
