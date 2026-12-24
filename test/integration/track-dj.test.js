@@ -9,7 +9,7 @@ const { createPlexDJ } = require("../../intelligence/plex-dj");
 const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
 
 async function fixture(t, djOptions = {}) {
-  const state = { puts:[], nextModes:[], refreshes:0, playing:true, current:1, queue:"7", items:[1], reads:0, switches:0, catalogTracks:[1,2], adopts:[], parameters:[] };
+  const state = { puts:[], nextModes:[], refreshes:0, playing:true, current:1, queue:"7", items:[1], reads:0, switches:0, catalogTracks:[1,2], adopts:[], parameters:[], deletes:[] };
   const plex = http.createServer((req,res) => {
     const url = new URL(req.url,"http://localhost");
     const route = url.pathname;
@@ -38,7 +38,7 @@ async function fixture(t, djOptions = {}) {
       return send({playQueueID:8,playQueueSelectedItemID:state.current+10,playQueueSelectedItemOffset:0,
         playQueueTotalCount:1,Metadata:state.prepared.map(n=>({ratingKey:n,playQueueItemID:n+10}))});
     }
-    if (route === "/playQueues/8" && state.noQueue) {
+    if (route === "/playQueues/8" && state.queue!=="8" && state.prepared) {
       if (req.method==="PUT") state.prepared.push(Number(url.searchParams.get("uri").split("/").pop()));
       return send({playQueueID:8,playQueueSelectedItemID:state.prepared[0]+10,playQueueSelectedItemOffset:0,
         playQueueTotalCount:state.prepared.length,Metadata:state.prepared.map(n=>({ratingKey:n,playQueueItemID:n+10}))});
@@ -46,13 +46,21 @@ async function fixture(t, djOptions = {}) {
     if (route === "/player/playback/playMedia") {
       state.switches++;
       state.adopts.push({offset:url.searchParams.get("offset"),key:url.searchParams.get("key"),containerKey:url.searchParams.get("containerKey")});
-      state.queue="8";state.noQueue=false;state.items=state.prepared;
+      state.original=state.items.slice();
+      state.queue="8";state.noQueue=false;state.items=state.prepared;state.added=undefined;
       return send("<MediaContainer/>");
     }
     if (route === "/player/playback/setParameters") {
       state.parameters.push({repeat:url.searchParams.get("repeat"),shuffle:url.searchParams.get("shuffle")});
       state.repeat=0;state.shuffle=0;
       return send("<MediaContainer/>");
+    }
+    if (req.method==="DELETE" && route.startsWith("/playQueues/"+state.queue+"/items/")) {
+      const item=Number(route.split("/").pop())-10;
+      assert.notEqual(item,state.current);
+      state.deletes.push(item);
+      state.items=state.items.filter(n=>n!==item);
+      return send({});
     }
     if (route === "/playQueues/7" || route === "/playQueues/8" && state.queue==="8") {
       if (req.method === "PUT") {
@@ -116,45 +124,42 @@ test("manual additions, queue replacement, pause and TV takeover cancel pending 
   }
 });
 
-test("existing tracks survive and a lost append acknowledgement cannot duplicate a track", async t => {
-  const {state,run} = await fixture(t);
-  state.items.push(3);
-  state.added=13;
+test("explicit requests keep priority when Radio extends a request-only queue", async t => {
+  const {state,run}=await fixture(t);
+  state.items=[1,3];state.added=13;
   await run();
-  assert.equal(state.puts.length,0);
-  state.items = [1];
-  state.added=undefined;
-  state.lostAck = true;
-  await run();
-  state.items = [1];
-  await run();
-  assert.equal(state.puts.length,1);
-});
-
-test("Radio inserts before the original source queue but respects manually queued Up Next", async t => {
-  const {state,run} = await fixture(t);
-  state.source = "library://library/item/%2Flibrary%2Fmetadata%2F1";
-  state.items = [1,3];
-  state.added = 13;
-  await run();
-  assert.equal(state.puts.length,0);
-  state.added = undefined;
-  await run();
-  assert.deepEqual(state.items,[1,2,3]);
-  assert.deepEqual(state.nextModes,["1"]);
+  assert.deepEqual(state.items,[1,3,2]);
+  assert.equal(state.switches,0);
   assert.equal(state.refreshes,1);
-  await run();
-  assert.equal(state.puts.length,1);
 });
 
-test("lost acknowledgement is verified on the next poll and refresh can be recovered", async t => {
-  const {state,run} = await fixture(t);
-  state.lostAck = true;
+test("playlist playback adopts a three-song DJ queue and retains explicitly added requests", async t => {
+  const {state,run,dj}=await fixture(t);
+  state.catalogTracks=[1,2,4,5,6,7];
+  state.source="library://library/item/%2Fplaylists%2F90";
+  state.items=[1,3,98,99];state.added=13;
+  await run();
+  assert.deepEqual(state.original,[1,3,98,99]);
+  assert.equal(state.items.length,5);
+  assert.deepEqual(state.items.slice(0,2),[1,3]);
+  assert.ok(state.items.slice(2).every(key=>state.catalogTracks.includes(key)));
+  assert.equal(new Set(state.items).size,5);
+  assert.equal(dj.status().planned,3);
+  assert.equal(state.adopts.length,1);
+  assert.equal(state.adopts[0].offset,"35000");
+  await run();
+  assert.equal(state.adopts.length,1);
+  assert.equal(state.items.length,5);
+});
+
+test("lost acknowledgement is reconciled without duplicate appends", async t => {
+  const {state,run}=await fixture(t);
+  state.lostAck=true;
   await run();
   assert.equal(state.puts.length,1);
-  assert.equal(state.refreshes,0);
   await run();
   assert.equal(state.puts.length,1);
+  assert.deepEqual(state.items,[1,2]);
   assert.equal(state.refreshes,1);
 });
 
@@ -186,12 +191,11 @@ test("a rapid skip to the selected song before acknowledgement retains skip feed
   assert.equal(dj.status().skips,1);
 });
 
-test("temporary catalog refresh failure preserves a usable known-good library without repeating", async t => {
-  const {state,dj,run,advance} = await fixture(t);
+test("temporary catalog refresh failure preserves a usable known-good queue without repeating", async t => {
+  const {state,dj,run,advance}=await fixture(t);
   state.catalogTracks=[1,2,3];
   await run();
-  state.current=state.items[1];
-  const remaining=[2,3].find(n=>n!==state.current);
+  state.current=state.items[1];const remaining=state.items[2];
   state.failCatalog=true;
   advance(31*60000);
   await run();
@@ -234,15 +238,16 @@ test("an idle catalog automatically ingests new playlist recordings without touc
   assert.equal(JSON.parse(fs.readFileSync(path.join(root,"neighborhoods-auto.json"),"utf8"))[0].key,"2");
 });
 
-test("single-song playback takes over an automatic source queue even without a source URI", async t => {
+test("an automatic playlist queue without a source URI is adopted instead of left in Up Next", async t => {
   const {state,run,dj}=await fixture(t);
-  state.items=[1,3];
+  state.items=[1,3];state.added=0;
   state.repeat=1;state.shuffle=1;
   await run();
-  assert.deepEqual(state.items,[1,2,3]);
+  assert.deepEqual(state.items,[1,2]);
+  assert.deepEqual(state.original,[1,3]);
   assert.deepEqual(state.parameters,[{repeat:"0",shuffle:"0"}]);
   assert.equal(dj.status().state,"queued");
-  assert.equal(state.switches,0);
+  assert.equal(state.adopts.length,1);
 });
 
 test("queue-less single-track playback adopts a verified two-track queue at the current offset once", async t => {
@@ -299,4 +304,43 @@ test("a song selected from the music folders but not a playlist seeds DJ Intelli
   assert.equal(dj.status().size,3);
   assert.equal(state.puts.length,1);
   assert.notEqual(state.items.at(-1),9);
+});
+
+test("Radio fills three real upcoming songs, replans after a skip and puts manual requests first", async t => {
+  const {state,run,dj}=await fixture(t);
+  state.catalogTracks=Array.from({length:12},(_,i)=>i+1);
+  await run();
+  assert.equal(state.items.length,4);
+  assert.equal(new Set(state.items).size,4);
+  assert.equal(dj.status().planned,3);
+  assert.equal(state.refreshes,1);
+  const initial=state.items.slice();
+  state.current=initial[1];
+  dj.feedback(true,"1");
+  await run();
+  assert.deepEqual(state.deletes.slice(0,2),initial.slice(2));
+  assert.equal(state.items.slice(state.items.indexOf(state.current)+1).length,3);
+  assert.equal(dj.status().planned,3);
+  const oldAuto=state.items.slice(state.items.indexOf(state.current)+1);
+  state.items.push(99);state.added=109;
+  await run();
+  assert.equal(state.items[state.items.indexOf(state.current)+1],99);
+  assert.ok(oldAuto.every(key=>state.deletes.includes(key)));
+  assert.equal(dj.status().planned,3);
+  assert.equal(dj.status().upcoming[0].source,"manual");
+  assert.equal(new Set(state.items).size,state.items.length);
+});
+
+test("a restarted DJ recognizes its previous queue without replacing the receiver or repeating the preview", async t => {
+  let saved;
+  const {state,base,run}=await fixture(t,{onQueueChanged:value=>{saved=value;}});
+  state.catalogTracks=[1,2,3,4,5,6];
+  await run();
+  assert.equal(saved.auto.length,3);
+  const previous=state.items.slice();
+  const dj=createPlexDJ({base,player:base,target:"pi",token:"test",getRecords:()=>({}),managedQueue:saved,recent:["1"]});
+  await dj.observe({key:"1",playing:true,mode:"rap",allowed:()=>true});
+  assert.deepEqual(state.items,previous);
+  assert.equal(state.switches,0);
+  assert.equal(dj.status().planned,3);
 });

@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createMusicIngest } = require("./music-ingest");
 const { source, profile, chooseRadio, radioLane, recordingMatches, normalizeRadioRecent } = require("./track-dj");
-const { parseMusicTimeline, parseCurrentQueueContext } = require("./plex-queue");
+const { parseMusicTimeline, parseCurrentQueueContext, normalizeManagedQueue } = require("./plex-queue");
 
 function readProfiles(filename) {
   if (!filename || !fs.existsSync(filename)) return new Map();
@@ -71,18 +71,23 @@ function cursor(queue, ctx) {
   const position = queue.playQueueSelectedItemOffset == null ? Number(queue.offset ?? 0) + index :
     Number(queue.playQueueSelectedItemOffset);
   const tail = index === entries.length-1 && Number.isSafeInteger(total) && total > 0 && position === total-1;
-  const added = String(queue.playQueueLastAddedItemID || "");
+  const added = /^\d+$/.test(String(queue.playQueueLastAddedItemID || "")) &&
+    Number(queue.playQueueLastAddedItemID)>0 ? String(queue.playQueueLastAddedItemID) : "";
   const addedIndex = entries.findIndex(item => String(item.playQueueItemID) === added);
-  const manualPending = !!added && (addedIndex < 0 || addedIndex > index);
-  const next = entries[index+1];
   const positionKnown = Number.isSafeInteger(position) && position >= 0 && position < total;
-  const canInsert = tail || (positionKnown && !!next && !manualPending);
-  return { id, tail, canInsert, manualPending, added, version:String(queue.playQueueVersion ?? ""),
-    count:total, nextId:String(next?.playQueueItemID || ""), nextKey:String(next?.ratingKey || "") };
+  const future = entries.slice(index+1).map(item=>({id:String(item.playQueueItemID || ""),key:String(item.ratingKey || "")}));
+  if (future.some(item=>!/^\d+$/.test(item.id)||!/^\d+$/.test(item.key))) return null;
+  const completeFuture=positionKnown && position+future.length===total-1;
+  const manualFuture=added && addedIndex<0 && !completeFuture ? null :
+    addedIndex>index ? future.slice(0,addedIndex-index) : [];
+  const manualPending=manualFuture===null || manualFuture.length>0;
+  const canInsert=tail || (positionKnown && future.length>0 && !manualPending);
+  return {id,tail,canInsert,manualPending,manualFuture,added,version:String(queue.playQueueVersion ?? ""),
+    count:total,future,completeFuture,nextId:future[0]?.id || "",nextKey:future[0]?.key || ""};
 
 }
 
-function createPlexDJ({ base, player, target, token, profiles, getRecords, pick, recent = [], onRecentChanged = () => {}, skipThreshold = 2, skipWindowMs = 600000, fetchImpl = fetch, clock = Date.now, musicRoot = "/mnt/music/RSVP Radio", ingestFactory = createMusicIngest }) {
+function createPlexDJ({ base, player, target, token, profiles, getRecords, pick, recent = [], onRecentChanged = () => {}, managedQueue = null, onQueueChanged = () => {}, skipThreshold = 2, skipWindowMs = 600000, fetchImpl = fetch, clock = Date.now, musicRoot = "/mnt/music/RSVP Radio", ingestFactory = createMusicIngest }) {
   const headers = { "X-Plex-Token":token, "X-Plex-Client-Identifier":"rsvp-radio-dj" };
   const status = { state:"waiting", size:0, matched:0, method:"", refresh:"", skipThreshold, skipWindowMs };
   const ingest = profiles && fs.existsSync(profiles) ? ingestFactory({
@@ -90,14 +95,33 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
   }) : null;
   let loading = null, liveJobs = new Map();
   let recentKeys = normalizeRadioRecent(recent), lastHeard = "", reconcileRecent = !recentKeys.length;
-  let orphan = null, commandId = 0;
+  const PLAN_SIZE = 3;
+  let owner = normalizeManagedQueue(managedQueue), adoption = null, commandId = 0;
+  if (owner) owner.refreshPending=true;
+  let pending = null, replan = false, serverId = "";
   let songs = new Map(), history = [], current = "", queue = "", lane = "", clean = 0;
-  let skipEvents = [], planned = null, write = null;
+  let skipEvents = [];
   let expires = 0, nextCheck = 0, busy = false, observed = "", epoch = 0;
   const state = name => { status.state = name; };
-  const resetDirection = () => { lane = ""; clean = 0; skipEvents = []; planned = null; };
-  const resetSession = () => { resetDirection(); history = []; current = ""; queue = ""; write = null; orphan = null; };
+  const resetDirection = () => { lane = ""; clean = 0; skipEvents = []; replan = false; };
+  const resetSession = () => { resetDirection(); history = []; current = ""; queue = ""; pending = null; adoption = null; };
   const recentSkips = () => skipEvents.filter(event => clock()-event.at <= skipWindowMs);
+  function saveOwner(value) {
+    const next=normalizeManagedQueue(value);
+    if (JSON.stringify(owner)===JSON.stringify(next)) return;
+    owner=next;
+    onQueueChanged(owner);
+  }
+  const autoFor = id => owner?.auto.find(item=>item.id===id);
+  const ownedAuto = item => autoFor(item.id)?.key===item.key;
+  const ids = items => items.map(item=>item.id).join(",");
+  const keys = items => items.map(item=>item.key).join(",");
+  function sameQueue(a,b) {
+    if (!a || !b || a.queue!==b.queue || !!a.orphan!==!!b.orphan) return false;
+    if (a.orphan) return true;
+    return a.occurrence===b.occurrence && a.version===b.version && a.count===b.count &&
+      a.added===b.added && ids(a.future)===ids(b.future);
+  }
   function saveRecent(keys) {
     const next = normalizeRadioRecent(keys);
     if (next.join(",") === recentKeys.join(",")) return;
@@ -195,8 +219,12 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
       if (error.message === "plex_http_404") return {orphan:true,timeline,queue:ctx.queueId};
       throw error;
     }
-    const item = cursor(q,ctx);
+    let item = cursor(q,ctx);
     if (!item) return null;
+    if (item.manualFuture===null || (owner?.id===ctx.queueId && !item.completeFuture)) {
+      item=cursor(await get("/playQueues/"+ctx.queueId,{window:200,...(ctx.itemId ? {center:ctx.itemId} : {})}),ctx);
+      if (!item) return null;
+    }
     return { ...item, timeline, queue:ctx.queueId, occurrence:ctx.queueId + "/" + item.id };
   }
 
@@ -222,159 +250,236 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
 
   const uriFor = (server,key) => "server://" + server + "/com.plexapp.plugins.library/library/metadata/" + key;
 
-  async function adoptSingleSong(before,key,result,server,valid) {
-    // Only recover a genuinely unavailable queue, and only after a second live
-    // observation. Never seek or restart a valid queue or act on stop/pause.
-    const identity = key + "/" + before.queue;
-    if (orphan?.identity !== identity) {
-      orphan = {identity,attempted:false};
-      nextCheck = Math.min(nextCheck,clock()+2500);
-      return state("waiting_for_single_song_queue");
-    }
-    if (orphan.attempted) return state("queue_adoption_unconfirmed");
-    const stillOrphan = async () => {
-      const live = await snapshot(key);
-      if (!valid() || !live?.orphan || live.queue !== before.queue) return null;
-      const {timeline} = live;
-      if (!Number.isSafeInteger(timeline.time) || !Number.isSafeInteger(timeline.duration) ||
-          timeline.duration-timeline.time<3000 || (timeline.machineIdentifier && timeline.machineIdentifier!==server)) return null;
-      return live;
-    };
-    if (!await stillOrphan()) return state("queue_changed");
-    // Create under the DJ controller, leaving the receiver's queue untouched
-    // until the new seed-plus-successor container is confirmed.
-    orphan.attempted = true;
-    const created = await request(base,"/playQueues",{
-      uri:uriFor(server,key),type:"audio",key:"/library/metadata/"+key,shuffle:0,repeat:0,continuous:0,
-    },"POST",true);
-    const id = String(created.playQueueID || "");
-    if (!/^\d+$/.test(id)) return state("queue_creation_unconfirmed");
-    const ctx = {queueId:id,ratingKey:key,itemId:String(created.playQueueSelectedItemID || "")};
-    const start = cursor(created,ctx);
-    if (!start?.tail || start.count!==1) return state("queue_creation_unconfirmed");
-    await request(base,"/playQueues/"+id,{uri:uriFor(server,result.song.key),next:1},"PUT",true);
-    const prepared = cursor(await get("/playQueues/"+id,{window:4}),ctx);
-    if (prepared?.nextKey !== result.song.key) return state("queue_creation_unconfirmed");
-    const latest = await stillOrphan();
-    if (!latest) return state("queue_changed");
-    const origin = new URL(base);
-    if (!["http:","https:"].includes(origin.protocol)) return state("server_unknown");
-    write = {occurrence:id+"/"+start.id,key:result.song.key,lane:result.lane,previousNextId:"",existing:true};
-    status.method = result.method;
-    status.refresh = "not_needed";
-    await local("/player/playback/playMedia",{
-      key:"/library/metadata/"+key,containerKey:"/playQueues/"+id+"?window=200&own=1",
-      offset:latest.timeline.time,machineIdentifier:server,address:origin.hostname,
-      port:origin.port || (origin.protocol==="https:" ? "443" : "80"),protocol:origin.protocol.slice(0,-1),token,type:"music",
-    });
-    queue = id;
-    const after = await snapshot(key);
-    if (valid() && write && after?.occurrence === write.occurrence) await confirmWrite(after,key,valid);
-    else state("queue_adoption_unconfirmed");
+  function publishPlan(view) {
+    const upcoming=view?.future || [];
+    status.upcoming=upcoming.map(item=>({key:item.key,source:ownedAuto(item)?"dj":"manual",lane:ownedAuto(item)?autoFor(item.id).lane:""}));
+    status.nextLane=status.upcoming.find(item=>item.source==="dj")?.lane || "";
+    status.planned=status.upcoming.filter(item=>item.source==="dj").length;
   }
 
-  async function confirmWrite(before,key,valid) {
-    if (!write || write.occurrence !== before.occurrence) return false;
-    if (before.nextKey !== write.key || before.nextId === write.previousNextId) {
-      if (status.refresh !== "sent") state("write_unconfirmed");
-      else state("respecting_queue");
-      return true;
+  async function choosePlan(seed, prefix, needed, mode, manual) {
+    let anchor=seed, projectedLane=radioLane(seed,lane), projectedClean=clean;
+    let projectedHistory=history.map(k=>songs.get(k)).filter(Boolean);
+    const blocked=[...recentKeys,...prefix.map(item=>item.key)];
+    const records=getRecords();
+    const skips=recentSkips();
+    for (const item of prefix) {
+      const track=songs.get(item.key);
+      if (!track) continue;
+      projectedHistory.push(anchor);
+      const nextLane=ownedAuto(item) ? autoFor(item.id).lane : radioLane(track,projectedLane);
+      projectedClean=nextLane===projectedLane ? projectedClean+1 : 0;
+      anchor=track;projectedLane=nextLane;
     }
-    if (!valid()) return true;
-    const live = await receiver(key);
-    if (live?.ctx?.queueId !== before.queue || !valid()) return true;
-    planned = {key:write.key,lane:write.lane};
-    state("queued");
-    if (!write.existing && status.refresh !== "sent") {
+    const plan=[];
+    for (let n=0;n<needed;n++) {
+      const result=await chooseRadio({
+        current:anchor,songs:songs.values(),history:projectedHistory,
+        recentKeys:blocked,recentTracks:blocked.map(k=>songs.get(k)).filter(Boolean),
+        mode,manual,date:new Date(clock()),records,skips:n===0 && !prefix.length ? skips.length : 0,skipThreshold,
+        skippedLanes:skips.map(event=>event.lane),clean:projectedClean,lane:projectedLane,
+      },pick);
+      if (!result) break;
+      plan.push({key:result.song.key,lane:result.lane,method:result.method});
+      blocked.push(result.song.key);
+      projectedHistory=[...projectedHistory.slice(-23),anchor];
+      projectedClean=result.lane===projectedLane ? projectedClean+1 : 0;
+      anchor=result.song;projectedLane=result.lane;
+    }
+    return plan;
+  }
+
+  async function notifyReceiver(key,view,valid) {
+    if (!valid() || owner?.id!==view.queue) return;
+    const live=await receiver(key);
+    if (!valid() || live?.ctx?.queueId!==view.queue) return;
+    if (owner.refreshPending) {
       try {
-        await local("/player/playback/refreshPlayQueue",{playQueueID:before.queue,type:"music"});
-        status.refresh = "sent";
-      } catch { status.refresh = "unconfirmed"; }
+        await local("/player/playback/refreshPlayQueue",{playQueueID:view.queue,type:"music"});
+        status.refresh="sent";
+        saveOwner({...owner,refreshPending:false});
+      } catch { status.refresh="unconfirmed"; }
     }
     if (valid() && (live.timeline.repeat || live.timeline.shuffle)) {
       try { await local("/player/playback/setParameters",{type:"music",repeat:0,shuffle:0}); }
       catch { state("queue_parameters_unconfirmed"); }
     }
-    return true;
   }
 
-  async function fill(key, mode, manual, valid) {
+  async function adoptQueue(before,key,seed,mode,manual,server,valid) {
+    const identity=key+"/"+before.queue+"/"+(before.occurrence || "");
+    if (adoption?.identity!==identity) adoption={identity,attempted:false,seen:0};
+    if (before.orphan && adoption.seen++===0) {
+      nextCheck=Math.min(nextCheck,clock()+2500);
+      return state("waiting_for_single_song_queue");
+    }
+    if (adoption.attempted) return state("queue_adoption_unconfirmed");
+    const manualItems=before.orphan ? [] : before.manualFuture;
+    if (!manualItems) return state("manual_queue_not_fully_reported");
+    async function unchanged() {
+      const live=await snapshot(key);
+      if (!valid() || !sameQueue(before,live)) return null;
+      const tl=live.timeline;
+      if (!Number.isSafeInteger(tl.time) || !Number.isSafeInteger(tl.duration) ||
+          tl.duration-tl.time<5000 || (tl.machineIdentifier && tl.machineIdentifier!==server)) return null;
+      return live;
+    }
+    const plan=await choosePlan(seed,manualItems,PLAN_SIZE,mode,manual);
+    if (!plan.length) return state("no_compatible_track");
+    if (!await unchanged()) return state("queue_changed");
+    adoption.attempted=true;
+    const created=await request(base,"/playQueues",{
+      uri:uriFor(server,key),type:"audio",key:"/library/metadata/"+key,shuffle:0,repeat:0,continuous:0,
+    },"POST",true);
+    const id=String(created.playQueueID || "");
+    if (!/^\d+$/.test(id) || id===before.queue) return state("queue_creation_unconfirmed");
+    const ctx={queueId:id,ratingKey:key,itemId:String(created.playQueueSelectedItemID || "")};
+    const start=cursor(created,ctx);
+    if (!start?.tail || start.count!==1) return state("queue_creation_unconfirmed");
+    const expected=[...manualItems,...plan];
+    // Build a separate queue while the original plays; never delete source playlist items.
+    for (const item of expected) {
+      if (!valid()) return;
+      await request(base,"/playQueues/"+id,{uri:uriFor(server,item.key),next:0},"PUT",true);
+    }
+    const prepared=cursor(await get("/playQueues/"+id,{window:200}),ctx);
+    if (!prepared?.completeFuture || keys(prepared.future)!==keys(expected)) return state("queue_creation_unconfirmed");
+    const latest=await unchanged();
+    if (!latest) return state("queue_changed");
+    const origin=new URL(base);
+    if (!["http:","https:"].includes(origin.protocol)) return state("server_unknown");
+    const auto=prepared.future.slice(manualItems.length).map((item,n)=>({...item,lane:plan[n].lane}));
+    // Persist ownership before the command, including if its response is lost.
+    saveOwner({id,auto,refreshPending:true});
+    status.method=plan[0].method;
+    status.refresh="pending";
+    await local("/player/playback/playMedia",{
+      key:"/library/metadata/"+key,containerKey:"/playQueues/"+id+"?window=200&own=1",
+      offset:latest.timeline.time,machineIdentifier:server,address:origin.hostname,
+      port:origin.port || (origin.protocol==="https:" ? "443" : "80"),protocol:origin.protocol.slice(0,-1),token,type:"music",
+    });
+    const after=await snapshot(key);
+    if (!valid() || after?.queue!==id || after.occurrence!==id+"/"+start.id) return state("queue_adoption_unconfirmed");
+    queue=id;
+    adoption=null;
+    replan=false;
+    state("queued");
+    publishPlan(after);
+    await notifyReceiver(key,after,valid);
+  }
+
+  async function reconcilePending(view) {
+    if (!pending || pending.queue!==view.queue) { pending=null; return true; }
+    const fresh=view.future.filter(item=>!pending.prior.includes(item.id));
+    if (fresh.length===1 && fresh[0].key===pending.key) {
+      saveOwner({...owner,auto:[...owner.auto,{...fresh[0],lane:pending.lane}],refreshPending:true});
+      pending=null;
+      return true;
+    }
+    if (view.occurrence!==pending.occurrence) { pending=null; return true; }
+    state("write_unconfirmed");
+    return false;
+  }
+
+  async function maintainQueue(before,key,seed,mode,manual,server,valid) {
+    let view=before;
+    if (!view.completeFuture) return state("manual_queue_not_fully_reported");
+    if (!await reconcilePending(view)) return;
+    if (!valid() || owner?.id!==view.queue) return;
+    // Preserve the selected occurrence until its lane has been observed.
+    const visible=new Map([[view.id,key],...view.future.map(item=>[item.id,item.key])]);
+    saveOwner({...owner,auto:owner.auto.filter(item=>visible.get(item.id)===item.key)});
+
+    const isAuto = ownedAuto;
+    const userItems = view.future.filter(item=>!isAuto(item));
+    const autoItems = view.future.filter(isAuto);
+    const misordered=userItems.some(item=>view.future.findIndex(row=>row.id===item.id)>view.future.findIndex(isAuto));
+    const bad=autoItems.some(item=>recentKeys.includes(item.key));
+    const remove=(replan || (autoItems.length && misordered) || bad) ? autoItems : autoItems.slice(PLAN_SIZE);
+    // Only remove items we personally inserted, never a manual request/current song.
+    try {
+      for (const item of remove) {
+        const check=await snapshot(key);
+        if (!valid() || !sameQueue(view,check) || !ownedAuto(item) || !check.future.some(row=>row.id===item.id && row.key===item.key)) return state("queue_changed");
+        saveOwner({...owner,refreshPending:true});
+        await request(base,"/playQueues/"+view.queue+"/items/"+item.id,{},"DELETE");
+        const after=await snapshot(key);
+        if (!valid() || after?.occurrence!==view.occurrence || after.future.some(row=>row.id===item.id)) return state("write_unconfirmed");
+        view=after;
+        saveOwner({...owner,auto:owner.auto.filter(row=>row.id!==item.id)});
+      }
+      replan=false;
+      const needed=Math.max(0,PLAN_SIZE-view.future.filter(isAuto).length);
+      const plan=needed ? await choosePlan(seed,view.future,needed,mode,manual) : [];
+      if (!valid()) return;
+      for (const item of plan) {
+        const check=await snapshot(key);
+        if (!valid() || !sameQueue(view,check) || owner?.id!==view.queue) return state("queue_changed");
+        pending={queue:view.queue,occurrence:view.occurrence,key:item.key,lane:item.lane,prior:view.future.map(row=>row.id)};
+        status.method=item.method;
+        saveOwner({...owner,refreshPending:true});
+        try { await request(base,"/playQueues/"+view.queue,{uri:uriFor(server,item.key),next:0},"PUT",true); }
+        catch (error) {
+          if (/^plex_http_(400|401|403|404)$/.test(error.message)) pending=null;
+          // A lost response is reconciled from the live queue; never blindly retry.
+          if (pending) {
+            const after=await snapshot(key).catch(()=>null);
+            if (valid() && after?.occurrence===view.occurrence && await reconcilePending(after)) view=after;
+          }
+          throw error;
+        }
+        const after=await snapshot(key);
+        if (!valid() || after?.occurrence!==view.occurrence || !await reconcilePending(after)) return state("write_unconfirmed");
+        // A concurrent manual addition or reordering triggers a fresh plan later.
+        if (after.future.at(-1)?.key!==item.key || after.future.length!==view.future.length+1 ||
+            ids(after.future.slice(0,-1))!==ids(view.future)) return state("queue_changed");
+        view=after;
+      }
+      publishPlan(view);
+      state(view.future.length?"queued":"no_compatible_track");
+    } finally {
+      if (valid() && owner?.id===view.queue && (owner.refreshPending || view.timeline.repeat || view.timeline.shuffle)) await notifyReceiver(key,view,valid);
+    }
+  }
+
+  async function fill(key,mode,manual,valid) {
     if (!target || !token) return state("receiver_unconfigured");
-    const before = await snapshot(key);
+    const before=await snapshot(key);
     if (!valid()) return;
     if (!before) return state("no_matching_queue");
     if (!before.orphan) {
-      if (queue && queue !== before.queue) resetSession();
-      queue = before.queue;
-      orphan = null;
+      if (queue && queue!==before.queue) resetSession();
+      queue=before.queue;
     }
-    if (key !== current) {
-      if (current) history = [...history.slice(-23),current];
-      const chosen = planned || write;
-      if (chosen?.key === key) {
-        if (chosen.lane !== lane) { lane = chosen.lane; clean = 0; }
-      } else if (current) {
-        // A same-queue jump seeds the observed song. Preserve recent skip evidence
-        // even when the receiver advances before an in-flight selection is confirmed.
-        lane = ""; clean = 0;
-      }
-      current = key;
-      planned = null;
-      write = null;
-      orphan = null;
+    if (key!==current) {
+      if (current) history=[...history.slice(-23),current];
+      const chosen=owner?.id===before.queue && autoFor(before.id)?.key===key ? autoFor(before.id) : null;
+      if (chosen) {
+        if (chosen.lane!==lane) { lane=chosen.lane;clean=0; }
+      } else if (current) { lane="";clean=0;replan=true; }
+      current=key;
+      adoption=null;
     }
-    if (!before.orphan && await confirmWrite(before,key,valid)) return;
-    if (!before.orphan && !before.canInsert) return state("respecting_queue");
-
     await refreshCatalog();
     if (!valid()) return;
     if (!songs.size) return state("empty_catalog");
-    const seed = await seedFor(key);
+    const seed=await seedFor(key);
     if (!valid()) return;
     if (!seed) return state("unknown_seed");
-    lane = radioLane(seed,lane);
-    const skips = recentSkips();
-    const result = await chooseRadio({
-      current:seed, songs:songs.values(), history:history.map(k => songs.get(k)).filter(Boolean),
-      recentKeys, recentTracks:recentKeys.map(k=>songs.get(k)).filter(Boolean),
-      mode, manual, date:new Date(clock()), records:getRecords(), skips:skips.length, skipThreshold,
-      skippedLanes:skips.map(event => event.lane), clean, lane,
-    },pick);
-    if (!valid()) return;
-    if (!result) return state("no_compatible_track");
-    const server = (await get("/identity")).machineIdentifier;
+    lane=radioLane(seed,lane);
+    const server=serverId || (await get("/identity")).machineIdentifier;
     if (!/^[a-z0-9_-]+$/i.test(server || "") || (before.timeline.machineIdentifier && before.timeline.machineIdentifier!==server)) return state("server_unknown");
-    if (before.orphan) return adoptSingleSong(before,key,result,server,valid);
-
-    const check = await snapshot(key);
-    if (!valid() || !check?.canInsert || check.occurrence !== before.occurrence ||
-        check.version !== before.version || check.count !== before.count ||
-        check.added !== before.added || check.nextId !== before.nextId) return state("queue_changed");
-
-    if (result.song.key === before.nextKey) {
-      write = {occurrence:before.occurrence,key:result.song.key,lane:result.lane,previousNextId:"",existing:true};
-      status.method = result.method;
-      status.refresh = "not_needed";
-      await confirmWrite(check,key,valid);
-      return;
+    serverId=server;
+    if (before.orphan) return adoptQueue(before,key,seed,mode,manual,server,valid);
+    if (owner?.id!==before.queue) {
+      if (before.manualFuture===null) return state("manual_queue_not_fully_reported");
+      if (!before.completeFuture || before.future.length!==before.manualFuture.length) {
+        return adoptQueue(before,key,seed,mode,manual,server,valid);
+      }
+      // A single-song or explicit-request-only queue can be extended in place.
+      saveOwner({id:before.queue,auto:[],refreshPending:false});
     }
-
-    // Never duplicate an uncertain write. Subsequent polls can verify it and retry only the refresh.
-    write = {occurrence:before.occurrence,key:result.song.key,lane:result.lane,previousNextId:before.nextId};
-    status.method = result.method;
-    status.refresh = "";
-    const uri = uriFor(server,result.song.key);
-    try {
-      await request(base,"/playQueues/"+before.queue,{uri,next:before.tail ? 0 : 1},"PUT",true);
-    } catch (error) {
-      // A documented rejection did not add an item, unlike an ambiguous disconnect.
-      if (/^plex_http_(400|401|403|404)$/.test(error.message)) write = null;
-      throw error;
-    }
-    if (!valid()) return;
-    const after = await snapshot(key);
-    if (!valid() || !after || after.occurrence !== before.occurrence) return state("write_unconfirmed");
-    await confirmWrite(after,key,valid);
+    return maintainQueue(before,key,seed,mode,manual,server,valid);
   }
 
   function observe({ key, mode, manual = false, playing, allowed }) {
@@ -403,6 +508,8 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
     observe,
     feedback(skipped,key = current) {
       if (skipped) {
+        replan = true;
+        nextCheck = 0;
         clean = 0;
         const song = songs.get(key);
         skipEvents = [...recentSkips(),{at:clock(),lane:song ? radioLane(song,lane) : lane}].slice(-5);
@@ -410,7 +517,7 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
     },
     suspend() { epoch++; observed = ""; state("suspended"); },
     endSession() { epoch++; observed = ""; lastHeard = ""; nextCheck = 0; resetSession(); state("waiting"); },
-    status:() => ({...status, automatic:ingest?.status(), recentCount:recentKeys.length, lane, clean, skips:recentSkips().length, nextLane:planned?.lane || ""}),
+    status:() => ({...status, automatic:ingest?.status(), recentCount:recentKeys.length, lane, clean, skips:recentSkips().length, managedQueue:owner?.id || "", nextLane:status.nextLane || ""}),
   };
 }
 

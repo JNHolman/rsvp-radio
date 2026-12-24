@@ -152,3 +152,11 @@ test("recent Radio recordings persist across restart, deduplicate, and remain bo
   assert.equal(saved.includes("bad"),false);
   assert.equal(saved.filter(k=>k==="4").length,1);
 });
+
+test("Radio queue ownership and exact inserted item identifiers survive a restart", t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"rsvp-radio-queue-"));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const store=createStore(path.join(dir,"state.json"));
+  assert.ok(store.save({radioQueue:{id:"7",auto:[{id:"81",key:"50",lane:"game night"},{id:"bad",key:"5"}],refreshPending:true}}));
+  assert.deepEqual(createStore(store.path).load().radioQueue,{id:"7",auto:[{id:"81",key:"50",lane:"game night"}],refreshPending:true});
+});

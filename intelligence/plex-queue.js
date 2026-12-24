@@ -88,4 +88,16 @@ function parseUpcomingQueue(payload, context, limit = 5) {
     reason: "",
   };
 }
-module.exports = { parseCurrentQueueContext, parseTimelineQueueContext, parseMusicTimeline, parseUpcomingQueue };
+function normalizeManagedQueue(value) {
+  const id=validId(value?.id);
+  if (!id) return null;
+  const auto=[];
+  for (const row of Array.isArray(value.auto) ? value.auto : []) {
+    const item=validId(row?.id),key=validId(row?.key);
+    if (!item || !key || auto.some(r=>r.id===item)) continue;
+    auto.push({id:item,key,lane:str(row.lane).slice(0,100)});
+  }
+  return {id,auto:auto.slice(-12),refreshPending:!!value.refreshPending};
+}
+
+module.exports = { parseCurrentQueueContext, parseTimelineQueueContext, parseMusicTimeline, parseUpcomingQueue, normalizeManagedQueue };

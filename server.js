@@ -363,6 +363,12 @@ const trackDJ = process.env.RSVP_TRACK_DJ === "1" ? require("./intelligence/plex
   getRecords: skipTracker.snapshot,
   recent: _persistedRuntime.radioRecent,
   onRecentChanged: recent => { _persistedRuntime.radioRecent = recent; _persistRuntimeState(); },
+  managedQueue: _persistedRuntime.radioQueue,
+  onQueueChanged: owned => {
+    _persistedRuntime.radioQueue = owned;
+    _persistRuntimeState();
+    _upNextCache.key = ""; _upNextCache.result = null; _upNextCache.pending = null; _upNextCache.at = 0;
+  },
   pick: _lanePickFn,
   skipThreshold: cfg.SKIP_STEER_THRESHOLD,
   skipWindowMs: cfg.STEERING_SKIP_WINDOW_MS || 10 * 60 * 1000,
@@ -784,6 +790,7 @@ function _persistRuntimeState() {
     videoResumeIndex: _persistedRuntime.videoResumeIndex,
     steeringEvidence: _steering.evidence(),
     radioRecent: _persistedRuntime.radioRecent,
+    radioQueue: _persistedRuntime.radioQueue,
   });
 }
 
@@ -2035,25 +2042,31 @@ const _queueUnavailable = (reason) => ({ available: false, tracks: [], reason })
 async function _loadUpNext(currentKey) {
   if (!cfg.PLEX_TOKEN || !currentKey) return _queueUnavailable("not_playing");
   try {
-    const sessionUrl = new URL("/status/sessions", cfg.PLEX_BASE);
-    sessionUrl.searchParams.set("X-Plex-Token", cfg.PLEX_TOKEN);
-    const sessionResponse = await fetchWithTimeout(sessionUrl.toString(), 3000);
-    if (!sessionResponse.ok) return _queueUnavailable("plex_sessions_unavailable");
-    let context = plexQueue.parseCurrentQueueContext(
-      await sessionResponse.text(), cfg.PLEX_TARGET_CLIENT_IDENTIFIER,
-    );
-    // The Pi's own timeline can carry the queue identity even when PMS
-    // /status/sessions does not (for example, Plexamp cached playback).
-    if ((!context || context.ratingKey !== currentKey) && PLEXAMP_PI_ID) {
+    let context = null;
+    // Prefer the Pi's actual queue: the PMS session can briefly report the old
+    // playlist when a DJ queue is attached at the same track/position.
+    if (PLEXAMP_PI_ID) {
       try {
         const localUrl = new URL("/player/timeline/poll", PLEXAMP_BASE);
-        localUrl.searchParams.set("wait", "0");
-        localUrl.searchParams.set("commandID", String(Date.now()));
-        localUrl.searchParams.set("X-Plex-Client-Identifier", "rsvp-radio");
-        localUrl.searchParams.set("X-Plex-Target-Client-Identifier", PLEXAMP_PI_ID);
-        const localResponse = await fetchWithTimeout(localUrl.toString(), 1800);
-        if (localResponse.ok) context = plexQueue.parseTimelineQueueContext(await localResponse.text());
+        localUrl.searchParams.set("wait","0");
+        localUrl.searchParams.set("commandID",String(Date.now()));
+        localUrl.searchParams.set("X-Plex-Client-Identifier","rsvp-radio");
+        localUrl.searchParams.set("X-Plex-Target-Client-Identifier",PLEXAMP_PI_ID);
+        const localResponse=await fetchWithTimeout(localUrl.toString(),1800);
+        if (localResponse.ok) {
+          const xml=await localResponse.text();
+          const timeline=plexQueue.parseMusicTimeline(xml);
+          if (timeline?.ratingKey && timeline.ratingKey!==currentKey) return _queueUnavailable("current_track_changed");
+          context=plexQueue.parseTimelineQueueContext(xml);
+        }
       } catch (_) { /* local timeline unavailable */ }
+    }
+    if (!context) {
+      const sessionUrl=new URL("/status/sessions",cfg.PLEX_BASE);
+      sessionUrl.searchParams.set("X-Plex-Token",cfg.PLEX_TOKEN);
+      const sessionResponse=await fetchWithTimeout(sessionUrl.toString(),3000);
+      if (!sessionResponse.ok) return _queueUnavailable("plex_sessions_unavailable");
+      context=plexQueue.parseCurrentQueueContext(await sessionResponse.text(),PLEXAMP_PI_ID || cfg.PLEX_TARGET_CLIENT_IDENTIFIER);
     }
     if (!context || context.ratingKey !== currentKey) {
       return _queueUnavailable("play_queue_not_reported");
@@ -2103,10 +2116,10 @@ app.get("/api/up-next", async (_req, res) => {
   const pending = _upNextCache.pending || _loadUpNext(key);
   _upNextCache.pending = pending;
   const result = await pending;
-  if (_upNextCache.key === key) {
+  if (_upNextCache.key === key && _upNextCache.pending === pending) {
     _upNextCache.result = result;
     _upNextCache.at = Date.now();
-    if (_upNextCache.pending === pending) _upNextCache.pending = null;
+    _upNextCache.pending = null;
   }
   return res.json(result);
 });
