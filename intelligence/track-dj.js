@@ -65,10 +65,21 @@ function profile(track, pool, verified) {
 function albumInfoFor(songs, artist, title) {
   const artistKey = value => normalize(value).replace(/\s+(?:feat\.?|ft\.?|featuring)\s+/g, ",")
     .replace(/\s*&\s*/g, ",").replace(/\s*,\s*/g, ",");
-  const titleKey = value => normalize(value).replace(/(?:\s*[([](?:clean|dirty|explicit|radio edit|album version|request)[)\]])+$/i, "").trim();
-  const a = artistKey(artist), b = titleKey(title);
+  const leadArtist = value => artistKey(value).split(",")[0];
+  const titleKey = (value, lead) => {
+    const key = normalize(value).replace(/(?:\s*[([](?:clean|dirty|explicit|radio edit|album version|request)[)\]])+$/i, "")
+      .replace(/['’]/g, "").replace(/[?!]+$/, "").replace(/\s+/g, " ").trim();
+    // This recording is commonly labeled with either spelling in DJ pools.
+    return lead === "fat joe" && key === "whats love" ? "whats luv" : key;
+  };
+  const a = artistKey(artist), lead = leadArtist(artist), b = titleKey(title, lead);
   if (!a || !b) return null;
-  const matching = [...songs].filter(song => artistKey(song.artist) === a && titleKey(song.title) === b && song.album);
+  const sameTitle = [...songs].filter(song => leadArtist(song.artist) === lead && titleKey(song.title, lead) === b && song.album);
+  const exact = sameTitle.filter(song => artistKey(song.artist) === a);
+  // Prefer the full credit. A lead-artist match can bridge omitted or extra
+  // featured-artist tags, but cannot choose between conflicting album editions.
+  const featureCredit = value => /\s+(?:feat\.?|ft\.?|featuring)\s+/i.test(value);
+  const matching = exact.length ? exact : sameTitle.filter(song => featureCredit(artist) || featureCredit(song.artist));
   if (new Set(matching.map(song => normalize(song.album))).size !== 1) return null;
   const withArt = matching.filter(song => song.albumThumb);
   if (new Set(withArt.map(song => song.albumThumb)).size !== 1) return null;

@@ -190,3 +190,11 @@ test("a recently played clean edition blocks the same dirty recording even if it
   const result=await chooseRadio({...run,current:seed,songs:[duplicate,fresh],recentKeys:["2"],recentTracks:[old],lane:"game night",history:[]});
   assert.equal(result.song.key,"4");
 });
+
+test("video artwork matches spelling and featured credits only for a unique recording", () => {
+  const original = {artist:"Fat Joe feat. Ashanti",title:"What's Luv?",album:"Jealous Ones Still Envy (J.O.S.E.)",albumThumb:"/library/metadata/17/thumb"};
+  assert.deepEqual(albumInfoFor([original],"Fat Joe ft. Ashanti Ja Rule","Whats Love (Dirty)"),{album:original.album,thumb:original.albumThumb});
+  assert.equal(albumInfoFor([original],"Other Artist","Whats Love"),null);
+  assert.equal(albumInfoFor([original],"Fat Joe","Whats Love (Remix)"),null);
+  assert.equal(albumInfoFor([original,{...original,artist:"Fat Joe",album:"Other Edition",albumThumb:"/library/metadata/18/thumb"}],"Fat Joe ft. Ashanti Ja Rule","Whats Love"),null);
+});
