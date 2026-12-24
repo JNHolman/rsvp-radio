@@ -87,6 +87,54 @@ function cursor(queue, ctx) {
 
 }
 
+// Album sleeves are presentation metadata, not DJ candidates. Search the
+// owned Plex library only on a missed catalog lookup, without blocking playback.
+function createAlbumLookup(get, catalogSongs, clock = Date.now) {
+  const cache = new Map(), pending = new Set();
+  let revision = 0;
+  function find(artist, title) {
+    const direct = albumInfoFor(catalogSongs(), artist, title);
+    if (direct) return direct;
+    const key = JSON.stringify([artist, title]);
+    const old = cache.get(key);
+    if (old && old.until > clock()) return old.value;
+    if (!artist || !title || pending.has(key) || pending.size >= 2) return null;
+    pending.add(key);
+    const clean = String(title).replace(/(?:\s*[([](?:clean|dirty|explicit|radio edit|album version|request)[)\]])+$/i, "").trim();
+    const phrase = clean.split(/['’?!]/).map(part => part.trim().replace(/^\w\s+|\s+\w$/g, "").trim()).sort((a,b)=>b.length-a.length)[0];
+    const lead = String(artist).split(/\s+(?:feat\.?|ft\.?|featuring)\s+/i)[0];
+    const queries = [...new Set([phrase || clean, lead].filter(Boolean))];
+    void (async () => {
+      let result = null;
+      const candidates = new Map();
+      for (const query of queries) {
+        const response = await get("/hubs/search", { query, limit: 25 });
+        for (const track of (response.Hub || []).flatMap(h => h.Metadata || [])) {
+          if (track.type !== "track") continue;
+          candidates.set(String(track.ratingKey), {
+            artist: track.originalTitle || track.grandparentTitle,
+            title: track.title, album: track.parentTitle,
+            albumThumb: track.parentThumb || track.thumb,
+          });
+        }
+        result = albumInfoFor([...catalogSongs(), ...candidates.values()], artist, title);
+        if (result) break;
+      }
+      return result;
+    })().then(value => {
+      cache.set(key,{value,until:clock()+(value ? 1800000 : 600000)});
+    }).catch(() => {
+      cache.set(key,{value:null,until:clock()+60000});
+    }).finally(() => {
+      pending.delete(key);
+      if (cache.size > 512) cache.delete(cache.keys().next().value);
+      revision++;
+    });
+    return null;
+  }
+  return { find, revision:()=>revision };
+}
+
 function createPlexDJ({ base, player, target, onReceiverFailure = () => {}, token, profiles, getRecords, pick, recent = [], onRecentChanged = () => {}, managedQueue = null, onQueueChanged = () => {}, skipThreshold = 2, skipWindowMs = 600000, fetchImpl = fetch, clock = Date.now, musicRoot = "/mnt/music/RSVP Radio", ingestFactory = createMusicIngest }) {
   const headers = { "X-Plex-Token":token, "X-Plex-Client-Identifier":"rsvp-radio-dj" };
   const status = { state:"waiting", size:0, matched:0, method:"", refresh:"", skipThreshold, skipWindowMs };
@@ -146,6 +194,7 @@ function createPlexDJ({ base, player, target, onReceiverFailure = () => {}, toke
     return json ? (await response.json()).MediaContainer : response.text();
   }
   const get = (path,params = {}) => request(base,path,params,"GET",true);
+  const albumLookup = createAlbumLookup(get, () => songs.values(), clock);
   const local = (path,params) => request(player,path,{
     ...params, commandID:(commandId = Math.max(commandId+1,clock())), "X-Plex-Target-Client-Identifier":target, "X-Plex-Client-Identifier":"rsvp-radio-dj",
   }).catch(async error => {
@@ -528,7 +577,8 @@ function createPlexDJ({ base, player, target, onReceiverFailure = () => {}, toke
     },
     suspend() { epoch++; observed = ""; state("suspended"); },
     endSession() { epoch++; observed = ""; lastHeard = ""; nextCheck = 0; resetSession(); state("waiting"); },
-    albumInfo: (artist, title) => albumInfoFor(songs.values(), artist, title),
+    albumInfo: albumLookup.find,
+    albumRevision: albumLookup.revision,
     status:() => ({...status, automatic:ingest?.status(), recentCount:recentKeys.length, lane, clean, skips:recentSkips().length, managedQueue:owner?.id || "", nextLane:status.nextLane || ""}),
   };
 }
@@ -552,4 +602,4 @@ function localPool(track,root) {
   return null;
 }
 
-module.exports = { createPlexDJ, catalog, cursor };
+module.exports = { createPlexDJ, catalog, cursor, createAlbumLookup };

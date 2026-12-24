@@ -51,6 +51,13 @@
     artist.textContent = first?.artist || "";
     title.title = first?.title || "";
     const url = safeArt(first?.artUrl);
+    const tv = lastMediaType === "video";
+    const shell = $("nextCover");
+    shell.classList.toggle("missingCover", tv && !!first && !url);
+    featured.onerror = () => {
+      featured.hidden = true;
+      shell.classList.toggle("missingCover", tv && !!first);
+    };
     if (url) {
       featured.src = url;
       featured.hidden = false;
@@ -70,6 +77,7 @@
       if (coverUrl) {
         img.src = coverUrl;
         img.alt = "Upcoming: " + (track.title || "song");
+        img.onerror = () => item.classList.add("missingCover");
       } else {
         img.alt = "Album artwork unavailable";
         item.classList.add("missingCover");

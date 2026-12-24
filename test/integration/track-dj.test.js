@@ -4,7 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const { startServer, makePublicDir } = require("../helpers/server-test-helper");
-const { createPlexDJ } = require("../../intelligence/plex-dj");
+const { createPlexDJ, createAlbumLookup } = require("../../intelligence/plex-dj");
 
 const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
 
@@ -388,4 +388,21 @@ test("a restarted DJ recognizes its previous queue without replacing the receive
   assert.deepEqual(state.items,previous);
   assert.equal(state.switches,0);
   assert.equal(dj.status().planned,3);
+});
+
+test("video art misses search the owned Plex catalog without delaying playback", async () => {
+  const queries = [];
+  const lookup = createAlbumLookup(async (path, params) => {
+    assert.equal(path, "/hubs/search");
+    queries.push(params.query);
+    return {Hub:[{Metadata:[{type:"track",ratingKey:"17",title:"U Know What’s Up",
+      grandparentTitle:"Donell Jones",parentTitle:"Where I Wanna Be",parentThumb:"/library/metadata/17/thumb"}]}]};
+  }, () => []);
+  assert.equal(lookup.find("Donell Jones ft. Lisa Left Eye Lopes","U Know What's Up (Dirty)"),null);
+  assert.equal(lookup.find("Donell Jones ft. Lisa Left Eye Lopes","U Know What's Up (Dirty)"),null);
+  await delay(10);
+  assert.deepEqual(queries,["Know What"]);
+  assert.deepEqual(lookup.find("Donell Jones ft. Lisa Left Eye Lopes","U Know What's Up (Dirty)"),
+    {album:"Where I Wanna Be",thumb:"/library/metadata/17/thumb"});
+  assert.equal(lookup.revision(),1);
 });

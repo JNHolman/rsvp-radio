@@ -185,6 +185,10 @@
   box-shadow:0 4px 12px rgba(0,0,0,.20);
 }
 .nowCard .cover img {display:block;width:100%;height:100%;object-fit:cover;}
+.stage.videoMode .nowCard .placeholder {
+  background:#0c172b;place-content:center;line-height:1.05;letter-spacing:.06em;
+  color:var(--rsvp-ivory);font-size:clamp(18px,1.8vw,34px);font-weight:750;
+}
 .nowCard .meta .nowExtras {
   position:relative;z-index:1;left:auto;right:auto;top:auto;bottom:auto;
   display:flex;flex-direction:column;gap:0;
@@ -253,7 +257,14 @@
   border:1.5px solid rgba(237,191,121,.83);border-radius:9px;
   background:rgba(12,23,43,.26);
 }
-.nextStripItem span,.nextStripItem small,.nextStripItem.missingCover img {display:none!important;}
+.nextStripItem span,.nextStripItem small,.nextStripItem.missingCover img,.nextCover.missingCover img {display:none!important;}
+.stage.videoMode .nextCover.missingCover,.stage.videoMode .nextStripItem.missingCover {
+  display:grid;place-items:center;background:#0c172b;
+}
+.stage.videoMode .nextCover.missingCover::before,.stage.videoMode .nextStripItem.missingCover::before {
+  content:"RSVP\A TV";white-space:pre;text-align:center;line-height:1.05;
+  color:var(--rsvp-ivory);font-size:clamp(10px,1.05vw,20px);font-weight:750;letter-spacing:.06em;
+}
 .upNext .signature {
   position:relative;z-index:1;
   flex:0 0 5.1vw;width:5.1vw;height:5.1vw;min-width:0;min-height:0;
