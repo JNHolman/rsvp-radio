@@ -74,6 +74,39 @@ app.use((req, res, next) => {
 });
 
 const fetch = global.fetch.bind(global);
+const PLEXAMP_BASE = process.env.PLEXAMP_BASE || "http://localhost:32500";
+let PLEXAMP_PI_ID = process.env.PLEXAMP_CLIENT_IDENTIFIER || cfg.PLEX_TARGET_CLIENT_IDENTIFIER || "";
+let _confirmedPlexampId = "", _plexampDiscoveryAt = 0, _plexampDiscoveryPending = null;
+
+// The local receiver is authoritative after re-registration; configured IDs are
+// only a fallback until /resources is available. Never discover from PMS sessions.
+async function refreshPlexampIdentity() {
+  if (_plexampDiscoveryPending) return _plexampDiscoveryPending;
+  if (Date.now() < _plexampDiscoveryAt) return PLEXAMP_PI_ID;
+  _plexampDiscoveryPending = (async () => {
+    try {
+      const r = await fetch(new URL("/resources", PLEXAMP_BASE), {
+        headers: { Accept: "application/xml" }, signal: AbortSignal.timeout(1500), redirect: "error",
+      });
+      if (r.ok) {
+        const id = plexParser.parseLocalPlexampIdentifier(await r.text());
+        if (id) {
+          if (id !== PLEXAMP_PI_ID) {
+            PLEXAMP_PI_ID = id;
+            _prevPollTrack = null;
+            trackDJ?.setTarget(id);
+            _upNextCache.key = ""; _upNextCache.result = null; _upNextCache.pending = null; _upNextCache.at = 0;
+          }
+          if (id !== _confirmedPlexampId) console.log(`[plexamp] Local player discovered: ${id}`);
+          _confirmedPlexampId = id;
+        }
+      }
+    } catch { /* keep the last known receiver and retry on the next interval */ }
+    finally { _plexampDiscoveryAt = Date.now() + 5000; _plexampDiscoveryPending = null; }
+    return PLEXAMP_PI_ID;
+  })();
+  return _plexampDiscoveryPending;
+}
 
 // ── Audio feature state ───────────────────────────────────────────────────────
 let lastFeatures = { bass: 0.0, energy: 0.0, updatedAt: 0 };
@@ -119,10 +152,10 @@ function fetchWithTimeout(url, ms, opts = {}) {
 // pass the configured client IDs through.
 
 function parseSessions(xml) {
-  const targetClientId = process.env.PLEXAMP_CLIENT_IDENTIFIER || cfg.PLEX_TARGET_CLIENT_IDENTIFIER || "";
+  const targetClientId = PLEXAMP_PI_ID;
   return plexParser.parseSessions(xml, {
     targetClientId,
-    requireTargetTrack: process.env.RSVP_TRACK_DJ === "1" && !!targetClientId,
+    requireTargetTrack: process.env.RSVP_TRACK_DJ === "1",
     // TV is started explicitly from RSVP Admin. Plex remains the catalog,
     // but a stray Plex Web/TV session must never steal media ownership.
     ignoreVideo: true,
@@ -356,8 +389,8 @@ const _lanePickFn = laneSteering.buildClaudePickFn({
 });
 const trackDJ = process.env.RSVP_TRACK_DJ === "1" ? require("./intelligence/plex-dj").createPlexDJ({
   base: cfg.PLEX_BASE,
-  player: process.env.PLEXAMP_BASE || "http://localhost:32500",
-  target: process.env.PLEXAMP_CLIENT_IDENTIFIER || cfg.PLEX_TARGET_CLIENT_IDENTIFIER,
+  player: PLEXAMP_BASE,
+  target: PLEXAMP_PI_ID,
   token: cfg.PLEX_TOKEN,
   profiles: path.join(__dirname, "data", "neighborhoods.json"),
   getRecords: skipTracker.snapshot,
@@ -612,10 +645,6 @@ let _currentVideoPath = "";
 // Only pause Plexamp if it was actively playing when video started.
 // Only resume if RSVP Radio was the one that paused it.
 //
-// Client-ID precedence:
-//   1. PLEXAMP_CLIENT_IDENTIFIER (env, dedicated)
-//   2. cfg.PLEX_TARGET_CLIENT_IDENTIFIER (the configured Pi client ID)
-//
 // Video handoff token: pause/resume requests are asynchronous and can
 // complete out of order relative to the actual video state. The token
 // solves this:
@@ -625,11 +654,6 @@ let _currentVideoPath = "";
 //     The function issues a corrective RESUME — because the actual command
 //     already hit Plex and Plexamp is now paused. Without this corrective
 //     step, late pauses would silently leave Plexamp paused with no flag set.
-const PLEXAMP_PI_ID =
-  process.env.PLEXAMP_CLIENT_IDENTIFIER ||
-  cfg.PLEX_TARGET_CLIENT_IDENTIFIER ||
-  "";
-const PLEXAMP_BASE = process.env.PLEXAMP_BASE || "http://localhost:32500";
 // Playback COMMANDS (pause/resume/stop) go DIRECT to Plexamp here, not via
 // PLEX_BASE (:32400). The PMS->Plexamp relay stops registering the client after
 // an SD reflash, silently dropping every resume-after-video. Verified on-device:
@@ -645,6 +669,7 @@ function _bumpVideoHandoffToken() {
 }
 
 async function _checkPlexampPlaying() {
+  await refreshPlexampIdentity();
   if (!PLEXAMP_PI_ID) return false;
   try {
     const url = `${cfg.PLEX_BASE}/status/sessions?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}`;
@@ -941,6 +966,7 @@ function _warmVideoCatalog() {
 }
 
 async function _plexampStateDirect() {
+  await refreshPlexampIdentity();
   if (!PLEXAMP_PI_ID) return "unknown";
   try {
     const url = `${PLEXAMP_BASE}/player/timeline/poll?wait=0&commandID=${Date.now()}`
@@ -1004,6 +1030,7 @@ async function _plexampPauseDirect({ preserveExistingPause = false } = {}) {
 // resuming the current track, and preserve the existing verified skipNext
 // workaround as a one-shot fallback only when direct playback stays stalled.
 async function _resumePlexampConfirmed({ fallbackIssued = false, markFallback = () => {}, active = () => true } = {}) {
+  await refreshPlexampIdentity();
   if (!PLEXAMP_PI_ID) return { ok: false, reason: "missing_plexamp_client" };
   const mk = (command) => `${PLEXAMP_BASE}/player/playback/${command}?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}&X-Plex-Target-Client-Identifier=${encodeURIComponent(PLEXAMP_PI_ID)}&X-Plex-Client-Identifier=rsvp-radio&commandID=${Date.now()}`;
   const waitPlaying = async () => {
@@ -1469,6 +1496,7 @@ async function _videoModeState({ bass, energy }) {
 
 // Cached playback uses the same programming and reputation logic as Plex sessions.
 async function _plexampTimelineState() {
+  await refreshPlexampIdentity();
   const empty = { playerState: "unknown", ratingKey: "", viewOffsetMs: 0, durationMs: 0 };
   if (!PLEXAMP_PI_ID) return empty;
   try {
@@ -1599,6 +1627,8 @@ async function pollSessions() {
   _maybeResumeAutomationForBlend(musicBlend);
 
   try {
+    await refreshPlexampIdentity();
+    if (_videoTransitionInFlight) return;
     if (_radioReturn) {
       if (_radioReturn.kioskConfirmed) await _completeRadioReturn();
       if (_radioReturn) {
@@ -2066,7 +2096,7 @@ async function _loadUpNext(currentKey) {
       sessionUrl.searchParams.set("X-Plex-Token",cfg.PLEX_TOKEN);
       const sessionResponse=await fetchWithTimeout(sessionUrl.toString(),3000);
       if (!sessionResponse.ok) return _queueUnavailable("plex_sessions_unavailable");
-      context=plexQueue.parseCurrentQueueContext(await sessionResponse.text(),PLEXAMP_PI_ID || cfg.PLEX_TARGET_CLIENT_IDENTIFIER);
+      context=plexQueue.parseCurrentQueueContext(await sessionResponse.text(),PLEXAMP_PI_ID);
     }
     if (!context || context.ratingKey !== currentKey) {
       return _queueUnavailable("play_queue_not_reported");
@@ -2100,6 +2130,7 @@ async function _loadUpNext(currentKey) {
 }
 
 app.get("/api/up-next", async (_req, res) => {
+  await refreshPlexampIdentity();
   res.setHeader("Cache-Control", "no-store");
   if (lastState.media?.type !== "audio" ||
       !["playing", "paused"].includes(lastState.media?.playerState)) {
@@ -3148,7 +3179,7 @@ app.get("/media/:ratingKey", async (req, res) => {
 });
 
 // Kiosk exit — stops Plexamp playback then kills Chromium
-app.post("/api/exit", (req, res) => {
+app.post("/api/exit", async (req, res) => {
   const isLocal = localOnlyRequest(req);
   if (!isLocal) {
     const presented = req.get("x-exit-token") || "";
@@ -3157,11 +3188,9 @@ app.post("/api/exit", (req, res) => {
     }
   }
 
-  // Use the resolved Plexamp client ID used by the rest of the handoff logic.
-  // PLEXAMP_CLIENT_IDENTIFIER can override the general target ID, and every
-  // Plexamp command must address the same client.
+  await refreshPlexampIdentity();
   const stopUrl = `${PLEXAMP_BASE}/player/playback/stop?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}&X-Plex-Target-Client-Identifier=${encodeURIComponent(PLEXAMP_PI_ID)}&X-Plex-Client-Identifier=rsvp-radio&commandID=1`;
-  fetchWithTimeout(stopUrl, 2000).catch(() => {});
+  if (PLEXAMP_PI_ID) fetchWithTimeout(stopUrl, 2000).catch(() => {});
   setTimeout(() => {
     // Integration tests exercise the route while a real production kiosk may
     // be running on the same Pi. Never let those tests kill its browser.
@@ -3210,7 +3239,7 @@ app.post("/plex", (req, res) => {
     }
   });
 
-  req.on("end", () => {
+  req.on("end", async () => {
     if (tooLarge) return;
 
     const payload = _parseWebhookBody(body);
@@ -3223,7 +3252,10 @@ app.post("/plex", (req, res) => {
 
     if (event === "media.scrobble") {
       const playerId = payload.Player?.uuid || payload.Player?.machineIdentifier;
-      if (trackDJ && PLEXAMP_PI_ID && playerId && playerId !== PLEXAMP_PI_ID) return res.sendStatus(200);
+      if (trackDJ) {
+        await refreshPlexampIdentity();
+        if (playerId && playerId !== PLEXAMP_PI_ID) return res.sendStatus(200);
+      }
       console.log(`[plex-webhook] scrobble | "${title}" by ${artist}`);
       if (_prevPollTrack && _prevPollTrack.ratingKey === ratingKey) {
         _prevPollTrack.scrobbled = true;

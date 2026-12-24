@@ -14,13 +14,22 @@ async function fixture(t, djOptions = {}) {
     const url = new URL(req.url,"http://localhost");
     const route = url.pathname;
     const send = body => res.end(typeof body === "string" ? body : JSON.stringify({MediaContainer:body}));
+    if (route === "/resources" && state.receiverId) {
+      if (state.discoveryUnavailable) { res.statusCode=503; return res.end(); }
+      return send(`<MediaContainer size="1"><Player product="Plexamp" machineIdentifier="${state.receiverId}"/></MediaContainer>`);
+    }
+    if (route.startsWith("/player/") && state.receiverId) {
+      const target = url.searchParams.get("X-Plex-Target-Client-Identifier");
+      (state.targets ||= []).push(target);
+      if (target !== state.receiverId) { res.statusCode=404; return res.end(); }
+    }
     if (route === "/player/timeline/poll") return send(
       '<MediaContainer><Timeline type="music" state="' + (state.playing ? "playing" : "paused") +
       '" ratingKey="' + state.current + '" time="35000" duration="210000" repeat="' + (state.repeat||0) + '" shuffle="' + (state.shuffle||0) + '"' +
       (state.noQueue ? ' containerKey="/library/metadata/'+state.current+'"' : ' playQueueID="'+state.queue+'" playQueueItemID="'+(state.current+10)+'"') + '/></MediaContainer>');
     if (route === "/status/sessions") return send(
-      '<MediaContainer><Track ratingKey="1" title="Seed" grandparentTitle="Singer" duration="210000" viewOffset="10000">' +
-      '<Player product="Plexamp" machineIdentifier="pi" state="playing"/></Track></MediaContainer>');
+      '<MediaContainer><Track ratingKey="' + (state.receiverId ? state.current : 1) + '" title="Seed" grandparentTitle="Singer" duration="210000" viewOffset="10000">' +
+      '<Player product="Plexamp" machineIdentifier="' + (state.receiverId || 'pi') + '" state="playing"/></Track></MediaContainer>');
     if (route === "/identity") return send({machineIdentifier:"library"});
     if (route === "/playlists") {
       if (state.failCatalog) {res.statusCode=503;return res.end();}
@@ -107,6 +116,34 @@ test("a live RSVP poll adds a compatible track without replacing the phone queue
     assert.equal(state.refreshes,1);
     assert.equal(state.switches,0);
     assert.equal(snapshot.media.ratingKey,"1");
+  } finally { await server.stop(); }
+});
+
+test("local Plexamp discovery replaces stale IDs and refreshes DJ commands without a restart", async t => {
+  const {state,base} = await fixture(t);
+  state.receiverId = "replacement-pi";
+  const server = await startServer({
+    PUBLIC_DIR:makePublicDir({withAssets:true}), PLEX_BASE:base, PLEXAMP_BASE:base,
+    PLEXAMP_CLIENT_IDENTIFIER:"old-pi", RSVP_TRACK_DJ:"1", POLL_MS:"150", POLL_TIMEOUT_MS:"1500",
+  });
+  async function until(predicate) {
+    for (let i=0; i<100 && !predicate(); i++) await delay(100);
+    assert.ok(predicate());
+  }
+  try {
+    await until(() => state.refreshes >= 1);
+    assert.equal((await (await fetch(server.baseUrl+"/state")).json()).media.ratingKey,"1");
+    assert.ok(state.targets.length > 0);
+    assert.ok(state.targets.every(id => id === "replacement-pi"));
+    const initial = state.targets.length;
+    state.receiverId = "reclaimed-pi";
+    state.current = 2;
+    state.catalogTracks.push(3);
+    await until(() => state.targets.slice(initial).includes("reclaimed-pi"));
+    const recovered = await (await fetch(server.baseUrl+"/state")).json();
+    assert.equal(recovered.media.ratingKey,"2");
+    assert.ok(!state.targets.includes("old-pi"));
+    assert.ok(!state.targets.slice(state.targets.indexOf("reclaimed-pi")).includes("replacement-pi"));
   } finally { await server.stop(); }
 });
 

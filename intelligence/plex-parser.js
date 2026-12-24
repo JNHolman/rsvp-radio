@@ -354,7 +354,21 @@ function parseMediaPart(xml) {
   return "";
 }
 
+// /resources describes the configured receiver itself, not PMS playback sessions.
+function parseLocalPlexampIdentifier(xml) {
+  if (!xmlParse) return "";
+  try {
+    const players = xmlParse(xml)?.MediaContainer?.Player;
+    const candidates = (Array.isArray(players) ? players : players ? [players] : [])
+      .filter(player => String(player["@_product"] || "").toLowerCase() === "plexamp");
+    if (candidates.length !== 1) return "";
+    const id = String(candidates[0]["@_machineIdentifier"] || "");
+    return /^[a-z0-9_-]+$/i.test(id) ? id : "";
+  } catch { return ""; }
+}
+
 module.exports = {
+  parseLocalPlexampIdentifier,
   parseSessions,
   isPlexampPlaying,
   parseMediaPart,

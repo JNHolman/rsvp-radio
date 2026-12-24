@@ -296,6 +296,7 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
     if (owner.refreshPending) {
       try {
         await local("/player/playback/refreshPlayQueue",{playQueueID:view.queue,type:"music"});
+        if (!valid()) return;
         status.refresh="sent";
         saveOwner({...owner,refreshPending:false});
       } catch { status.refresh="unconfirmed"; }
@@ -514,6 +515,13 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
         const song = songs.get(key);
         skipEvents = [...recentSkips(),{at:clock(),lane:song ? radioLane(song,lane) : lane}].slice(-5);
       } else { clean++; skipEvents = []; }
+    },
+    setTarget(id) {
+      if (id === target) return;
+      target = id;
+      epoch++; observed = ""; nextCheck = 0; lastHeard = "";
+      resetSession();
+      state("waiting");
     },
     suspend() { epoch++; observed = ""; state("suspended"); },
     endSession() { epoch++; observed = ""; lastHeard = ""; nextCheck = 0; resetSession(); state("waiting"); },

@@ -10,6 +10,15 @@ const test   = require("node:test");
 const assert = require("node:assert/strict");
 const plex   = require("../../intelligence/plex-parser");
 
+test("local receiver discovery accepts its own Plexamp resource, not unrelated sessions", () => {
+  const player = '<Player product="Plexamp" machineIdentifier="local-player-id"/>';
+  assert.equal(plex.parseLocalPlexampIdentifier(`<MediaContainer size="1">${player}</MediaContainer>`), "local-player-id");
+  assert.equal(plex.parseLocalPlexampIdentifier(`<MediaContainer><Track>${player}</Track></MediaContainer>`), "");
+  assert.equal(plex.parseLocalPlexampIdentifier(`<MediaContainer>${player}${player}</MediaContainer>`), "");
+  assert.equal(plex.parseLocalPlexampIdentifier('<MediaContainer><Player product="Plex Web" machineIdentifier="phone"/></MediaContainer>'), "");
+  assert.equal(plex.parseLocalPlexampIdentifier('<MediaContainer><Player product="Plexamp"/></MediaContainer>'), "");
+});
+
 // ── parseSessions: video filtering ────────────────────────────────────────────
 
 test("parseSessions: paused video with no audio → null (no black-screen lock)", () => {
