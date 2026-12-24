@@ -15,6 +15,7 @@ async function fixture(t, djOptions = {}) {
     const route = url.pathname;
     const send = body => res.end(typeof body === "string" ? body : JSON.stringify({MediaContainer:body}));
     if (route === "/resources" && state.receiverId) {
+      state.discoveryRequests = (state.discoveryRequests || 0) + 1;
       if (state.discoveryUnavailable) { res.statusCode=503; return res.end(); }
       return send(`<MediaContainer size="1"><Player product="Plexamp" machineIdentifier="${state.receiverId}"/></MediaContainer>`);
     }
@@ -135,13 +136,19 @@ test("local Plexamp discovery replaces stale IDs and refreshes DJ commands witho
     assert.equal((await (await fetch(server.baseUrl+"/state")).json()).media.ratingKey,"1");
     assert.ok(state.targets.length > 0);
     assert.ok(state.targets.every(id => id === "replacement-pi"));
+    // A healthy player must not be rediscovered on the old five-second timer.
+    await delay(5500);
+    assert.equal(state.discoveryRequests,1);
     const initial = state.targets.length;
+    const recoveryStart = Date.now();
     state.receiverId = "reclaimed-pi";
     state.current = 2;
     state.catalogTracks.push(3);
     await until(() => state.targets.slice(initial).includes("reclaimed-pi"));
     const recovered = await (await fetch(server.baseUrl+"/state")).json();
     assert.equal(recovered.media.ratingKey,"2");
+    assert.ok(Date.now()-recoveryStart < 4500, "mismatch triggers immediate discovery");
+    assert.equal(state.discoveryRequests,2);
     assert.ok(!state.targets.includes("old-pi"));
     assert.ok(!state.targets.slice(state.targets.indexOf("reclaimed-pi")).includes("replacement-pi"));
   } finally { await server.stop(); }

@@ -76,14 +76,19 @@ app.use((req, res, next) => {
 const fetch = global.fetch.bind(global);
 const PLEXAMP_BASE = process.env.PLEXAMP_BASE || "http://localhost:32500";
 let PLEXAMP_PI_ID = process.env.PLEXAMP_CLIENT_IDENTIFIER || cfg.PLEX_TARGET_CLIENT_IDENTIFIER || "";
+const PLEXAMP_DISCOVERY_INTERVAL_MS = 5 * 60 * 1000;
+const PLEXAMP_RECOVERY_MIN_MS = 15 * 1000;
 let _confirmedPlexampId = "", _plexampDiscoveryAt = 0, _plexampDiscoveryPending = null;
+let _plexampRecoveryAt = 0, _plexampRetryMs = PLEXAMP_RECOVERY_MIN_MS;
 
 // The local receiver is authoritative after re-registration; configured IDs are
 // only a fallback until /resources is available. Never discover from PMS sessions.
-async function refreshPlexampIdentity() {
+async function refreshPlexampIdentity(recover = false) {
   if (_plexampDiscoveryPending) return _plexampDiscoveryPending;
-  if (Date.now() < _plexampDiscoveryAt) return PLEXAMP_PI_ID;
+  const now = Date.now();
+  if (now < _plexampDiscoveryAt && (!recover || now < _plexampRecoveryAt)) return PLEXAMP_PI_ID;
   _plexampDiscoveryPending = (async () => {
+    let found = "", changed = false;
     try {
       const r = await fetch(new URL("/resources", PLEXAMP_BASE), {
         headers: { Accept: "application/xml" }, signal: AbortSignal.timeout(1500), redirect: "error",
@@ -91,7 +96,9 @@ async function refreshPlexampIdentity() {
       if (r.ok) {
         const id = plexParser.parseLocalPlexampIdentifier(await r.text());
         if (id) {
-          if (id !== PLEXAMP_PI_ID) {
+          found = id;
+          changed = id !== PLEXAMP_PI_ID;
+          if (changed) {
             PLEXAMP_PI_ID = id;
             _prevPollTrack = null;
             trackDJ?.setTarget(id);
@@ -101,8 +108,22 @@ async function refreshPlexampIdentity() {
           _confirmedPlexampId = id;
         }
       }
-    } catch { /* keep the last known receiver and retry on the next interval */ }
-    finally { _plexampDiscoveryAt = Date.now() + 5000; _plexampDiscoveryPending = null; }
+    } catch { /* preserve the last known receiver during a temporary outage */ }
+    finally {
+      const finished = Date.now();
+      // Healthy discovery is infrequent. Failures and unchanged-ID recovery
+      // attempts back off so an unrelated phone session or outage cannot hammer Plexamp.
+      if (found && (changed || !recover)) {
+        _plexampRetryMs = PLEXAMP_RECOVERY_MIN_MS;
+        _plexampRecoveryAt = 0;
+        _plexampDiscoveryAt = finished + PLEXAMP_DISCOVERY_INTERVAL_MS;
+      } else {
+        _plexampRecoveryAt = finished + _plexampRetryMs;
+        _plexampDiscoveryAt = found ? finished + PLEXAMP_DISCOVERY_INTERVAL_MS : _plexampRecoveryAt;
+        _plexampRetryMs = Math.min(_plexampRetryMs * 2, PLEXAMP_DISCOVERY_INTERVAL_MS);
+      }
+      _plexampDiscoveryPending = null;
+    }
     return PLEXAMP_PI_ID;
   })();
   return _plexampDiscoveryPending;
@@ -145,6 +166,25 @@ function fetchWithTimeout(url, ms, opts = {}) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), ms);
   return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
+}
+
+// Rediscover on receiver errors. Only retry a read when the identifier actually
+// changed: replaying an ambiguous pause, skip or stop could change playback twice.
+async function fetchPlexamp(url, ms) {
+  const requestUrl = new URL(url);
+  const target = requestUrl.searchParams.get("X-Plex-Target-Client-Identifier");
+  let response, failure;
+  try {
+    response = await fetchWithTimeout(url, ms);
+    if (response.ok) return response;
+  } catch (error) { failure = error; }
+  const id = await refreshPlexampIdentity(true);
+  if (id && id !== target && requestUrl.pathname === "/player/timeline/poll") {
+    requestUrl.searchParams.set("X-Plex-Target-Client-Identifier", id);
+    return fetchWithTimeout(requestUrl.toString(), ms);
+  }
+  if (failure) throw failure;
+  return response;
 }
 
 // ── Plex XML parsing ──────────────────────────────────────────────────────────
@@ -391,6 +431,7 @@ const trackDJ = process.env.RSVP_TRACK_DJ === "1" ? require("./intelligence/plex
   base: cfg.PLEX_BASE,
   player: PLEXAMP_BASE,
   target: PLEXAMP_PI_ID,
+  onReceiverFailure: () => refreshPlexampIdentity(true),
   token: cfg.PLEX_TOKEN,
   profiles: path.join(__dirname, "data", "neighborhoods.json"),
   getRecords: skipTracker.snapshot,
@@ -483,6 +524,7 @@ function _fireImmediatePlaylistSwitch(mode, reason) {
     if (result.ok) {
       _lastCommandedPlaylist = playlistKey;
     } else {
+      void refreshPlexampIdentity(true);
       console.warn(`[playlist] switch failed: ${result.reason}; retrying at next natural track boundary`);
       // A transient Plex/Plexamp failure must not permanently strand playback
       // on the wrong source. Preserve the no-mid-song rule by retrying only
@@ -619,6 +661,7 @@ function _flushPendingPlaylistSwitch(reason) {
           _musicBlendSession.sourceMode === mode) {
         _musicBlendSession.sourceMode = previousBlendSource;
       }
+      void refreshPlexampIdentity(true);
       console.warn(`[playlist] flush failed: ${result.reason}`);
       // For an ordinary boundary/lane switch, retain the request for the next
       // natural track boundary. Weighted-blend decisions are recalculated from
@@ -691,7 +734,7 @@ async function plexampPauseIfPlaying(token) {
   if (!isPlaying) return;
   try {
     const url = `${PLEXAMP_BASE}/player/playback/pause?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}&X-Plex-Target-Client-Identifier=${encodeURIComponent(PLEXAMP_PI_ID)}&X-Plex-Client-Identifier=rsvp-radio&commandID=${Date.now()}`;
-    const r = await fetchWithTimeout(url, 3000);
+    const r = await fetchPlexamp(url, 3000);
     if (!r.ok) {
       console.warn(`[plexamp] pause failed HTTP ${r.status} — not marking paused`);
       return;
@@ -705,7 +748,7 @@ async function plexampPauseIfPlaying(token) {
       console.warn("[plexamp] late pause landed after video state changed — issuing corrective resume");
       try {
         const resumeUrl = `${PLEXAMP_BASE}/player/playback/play?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}&X-Plex-Target-Client-Identifier=${encodeURIComponent(PLEXAMP_PI_ID)}&X-Plex-Client-Identifier=rsvp-radio&commandID=${Date.now()}`;
-        const rr = await fetchWithTimeout(resumeUrl, 3000);
+        const rr = await fetchPlexamp(resumeUrl, 3000);
         // If the corrective resume fails, retain ownership so the next poll can retry.
         // (Plex 4xx/5xx, client unavailable), we cannot silently abandon
         // recovery — Plexamp would stay paused with no flag set, no retry.
@@ -972,7 +1015,7 @@ async function _plexampStateDirect() {
     const url = `${PLEXAMP_BASE}/player/timeline/poll?wait=0&commandID=${Date.now()}`
       + `&X-Plex-Client-Identifier=rsvp-radio`
       + `&X-Plex-Target-Client-Identifier=${encodeURIComponent(PLEXAMP_PI_ID)}`;
-    const r = await fetchWithTimeout(url, 2000);
+    const r = await fetchPlexamp(url, 2000);
     if (!r.ok) return "unknown";
     const xml = await r.text();
     const tl = xml.match(/<Timeline\b[^>]*\btype="music"[^>]*>/i);
@@ -1012,7 +1055,7 @@ async function _plexampPauseDirect({ preserveExistingPause = false } = {}) {
   }
   try {
     const url = `${PLEXAMP_BASE}/player/playback/pause?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}&X-Plex-Target-Client-Identifier=${encodeURIComponent(PLEXAMP_PI_ID)}&X-Plex-Client-Identifier=rsvp-radio&commandID=${Date.now()}`;
-    const r = await fetchWithTimeout(url, 3000);
+    const r = await fetchPlexamp(url, 3000);
     if (!r.ok) {
       console.warn(`[video-mode] Plexamp pause HTTP ${r.status}`);
       return false;
@@ -1049,7 +1092,7 @@ async function _resumePlexampConfirmed({ fallbackIssued = false, markFallback = 
     if (state === "playing") return { ok: true };
     if (state === "unknown") return { ok: false, reason: "plexamp_state_unavailable" };
     if (!active()) return { ok:false, reason:"cancelled" };
-    const play = await fetchWithTimeout(mk("play"), 3000);
+    const play = await fetchPlexamp(mk("play"), 3000);
     if (!play.ok) return { ok: false, reason: `plexamp_play_http_${play.status}` };
     state = await waitPlaying();
     if (state === "playing") return { ok: true };
@@ -1058,10 +1101,10 @@ async function _resumePlexampConfirmed({ fallbackIssued = false, markFallback = 
       // Record intent before dispatch: an ambiguous timeout must not cause
       // repeated skips on subsequent polls or after a restart.
       markFallback();
-      const skip = await fetchWithTimeout(mk("skipNext"), 3000);
+      const skip = await fetchPlexamp(mk("skipNext"), 3000);
       if (!skip.ok) return { ok: false, reason: `plexamp_skip_http_${skip.status}` };
       if (!active()) return { ok:false, reason:"cancelled" };
-      await fetchWithTimeout(mk("play"), 3000);
+      await fetchPlexamp(mk("play"), 3000);
       if (await waitPlaying() === "playing") return { ok: true };
     }
     return { ok: false, reason: "plexamp_playback_unconfirmed" };
@@ -1503,7 +1546,7 @@ async function _plexampTimelineState() {
     const url = `${PLEXAMP_BASE}/player/timeline/poll?wait=0&commandID=${Date.now()}`
       + `&X-Plex-Client-Identifier=rsvp-radio`
       + `&X-Plex-Target-Client-Identifier=${encodeURIComponent(PLEXAMP_PI_ID)}`;
-    const r = await fetchWithTimeout(url, 2000);
+    const r = await fetchPlexamp(url, 2000);
     if (!r.ok) return empty;
     const xml = await r.text();
     const tl = plexQueue.parseMusicTimeline(xml);
@@ -1678,6 +1721,14 @@ async function pollSessions() {
 
     const sessionsXml = await r.text();
     let t = parseSessions(sessionsXml);
+    // A track exists but the local ID no longer matches; confirm the receiver
+    // against /resources instead of adopting another device's PMS session.
+    if (!t && /<Track\b/i.test(sessionsXml)) {
+      const previousId = PLEXAMP_PI_ID;
+      await refreshPlexampIdentity(true);
+      if (PLEXAMP_PI_ID !== previousId) t = parseSessions(sessionsXml);
+    }
+    if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
     let queueId = trackDJ ? plexQueue.parseCurrentQueueContext(sessionsXml,PLEXAMP_PI_ID)?.queueId || "" : "";
     let confirmedStop = t?.playerState === "stopped";
     let plexampFallback = false;
@@ -1690,6 +1741,10 @@ async function pollSessions() {
       queueId = tl.queueId || "";
       if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
       if (["playing", "paused"].includes(tl.playerState) && tl.ratingKey) {
+        // Plexamp can have a live local queue before PMS publishes a session.
+        // The recovery backoff also covers this transient mismatch.
+        await refreshPlexampIdentity(true);
+        if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
         const cached = _cachedTrackMeta?.ratingKey === tl.ratingKey ? _cachedTrackMeta : null;
         const meta = cached || await _fetchTrackMeta(tl.ratingKey);
         if (_videoTransitionInFlight || pollGeneration !== _videoHandoffToken) return;
@@ -2082,7 +2137,7 @@ async function _loadUpNext(currentKey) {
         localUrl.searchParams.set("commandID",String(Date.now()));
         localUrl.searchParams.set("X-Plex-Client-Identifier","rsvp-radio");
         localUrl.searchParams.set("X-Plex-Target-Client-Identifier",PLEXAMP_PI_ID);
-        const localResponse=await fetchWithTimeout(localUrl.toString(),1800);
+        const localResponse=await fetchPlexamp(localUrl.toString(),1800);
         if (localResponse.ok) {
           const xml=await localResponse.text();
           const timeline=plexQueue.parseMusicTimeline(xml);
@@ -3190,7 +3245,7 @@ app.post("/api/exit", async (req, res) => {
 
   await refreshPlexampIdentity();
   const stopUrl = `${PLEXAMP_BASE}/player/playback/stop?X-Plex-Token=${encodeURIComponent(cfg.PLEX_TOKEN)}&X-Plex-Target-Client-Identifier=${encodeURIComponent(PLEXAMP_PI_ID)}&X-Plex-Client-Identifier=rsvp-radio&commandID=1`;
-  if (PLEXAMP_PI_ID) fetchWithTimeout(stopUrl, 2000).catch(() => {});
+  if (PLEXAMP_PI_ID) fetchPlexamp(stopUrl, 2000).catch(() => {});
   setTimeout(() => {
     // Integration tests exercise the route while a real production kiosk may
     // be running on the same Pi. Never let those tests kill its browser.
@@ -3254,7 +3309,10 @@ app.post("/plex", (req, res) => {
       const playerId = payload.Player?.uuid || payload.Player?.machineIdentifier;
       if (trackDJ) {
         await refreshPlexampIdentity();
-        if (playerId && playerId !== PLEXAMP_PI_ID) return res.sendStatus(200);
+        if (playerId && playerId !== PLEXAMP_PI_ID) {
+          await refreshPlexampIdentity(true);
+          if (playerId !== PLEXAMP_PI_ID) return res.sendStatus(200);
+        }
       }
       console.log(`[plex-webhook] scrobble | "${title}" by ${artist}`);
       if (_prevPollTrack && _prevPollTrack.ratingKey === ratingKey) {

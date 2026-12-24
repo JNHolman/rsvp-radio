@@ -87,7 +87,7 @@ function cursor(queue, ctx) {
 
 }
 
-function createPlexDJ({ base, player, target, token, profiles, getRecords, pick, recent = [], onRecentChanged = () => {}, managedQueue = null, onQueueChanged = () => {}, skipThreshold = 2, skipWindowMs = 600000, fetchImpl = fetch, clock = Date.now, musicRoot = "/mnt/music/RSVP Radio", ingestFactory = createMusicIngest }) {
+function createPlexDJ({ base, player, target, onReceiverFailure = () => {}, token, profiles, getRecords, pick, recent = [], onRecentChanged = () => {}, managedQueue = null, onQueueChanged = () => {}, skipThreshold = 2, skipWindowMs = 600000, fetchImpl = fetch, clock = Date.now, musicRoot = "/mnt/music/RSVP Radio", ingestFactory = createMusicIngest }) {
   const headers = { "X-Plex-Token":token, "X-Plex-Client-Identifier":"rsvp-radio-dj" };
   const status = { state:"waiting", size:0, matched:0, method:"", refresh:"", skipThreshold, skipWindowMs };
   const ingest = profiles && fs.existsSync(profiles) ? ingestFactory({
@@ -148,6 +148,9 @@ function createPlexDJ({ base, player, target, token, profiles, getRecords, pick,
   const get = (path,params = {}) => request(base,path,params,"GET",true);
   const local = (path,params) => request(player,path,{
     ...params, commandID:(commandId = Math.max(commandId+1,clock())), "X-Plex-Target-Client-Identifier":target, "X-Plex-Client-Identifier":"rsvp-radio-dj",
+  }).catch(async error => {
+    await onReceiverFailure();
+    throw error;
   });
 
   function updateCatalogCounts() {
