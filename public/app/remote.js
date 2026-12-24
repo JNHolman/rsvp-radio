@@ -47,8 +47,27 @@ function renderNow() {
   $("status").textContent = queue.transitioning ? "Switching playback" : queue.active ? queue.paused ? "TV paused" : queue.progressFresh ? (queue.autoProgram ? ("TV · " + (queue.daypart || "Auto DJ")) : "TV playing") : "TV · waiting for player" : radio ? "Radio playing" : queue.owner === "tv" ? "TV stopped" : "Radio";
   $("neighborhood").textContent = queue.active ? queue.neighborhood || shortPlaylist(queue.title) : "";
   const art = media.artUrl || "";
-  if (art && art.startsWith("/")) { if ($("art").getAttribute("src") !== art) $("art").src = art; $("art").hidden = false; $("artFallback").hidden = true; }
-  else { $("art").hidden = true; $("artFallback").textContent = queue.active ? "RSVP TV" : "RSVP RADIO"; $("artFallback").hidden = false; }
+  const artImg = $("art"), artFallback = $("artFallback");
+  artFallback.textContent = queue.active ? "RSVP TV" : "RSVP RADIO";
+  if (art && art.startsWith("/")) {
+    if (artImg.getAttribute("src") !== art) {
+      artImg.hidden = true; artFallback.hidden = false;
+      const reveal = () => {
+        if (artImg.getAttribute("src") !== art || !artImg.naturalWidth) return;
+        artImg.hidden = false; artFallback.hidden = true;
+      };
+      artImg.onload = reveal;
+      artImg.onerror = () => {
+        if (artImg.getAttribute("src") !== art) return;
+        artImg.hidden = true; artFallback.hidden = false;
+      };
+      artImg.src = art;
+      if (artImg.complete) reveal();
+    }
+  } else {
+    artImg.removeAttribute("src"); artImg.onload = artImg.onerror = null;
+    artImg.hidden = true; artFallback.hidden = false;
+  }
   const duration = queue.active ? queue.durationMs : radio ? media.durationMs : 0;
   const elapsed = queue.active ? queue.positionMs : radio ? media.viewOffsetMs : 0;
   if (!dragging) {

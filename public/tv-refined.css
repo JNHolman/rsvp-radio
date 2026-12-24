@@ -250,6 +250,7 @@
   border-radius:9px;background:rgba(12,23,43,.29);
 }
 .nextCover img,.nextStripItem img {display:block;width:100%;height:100%;object-fit:cover;}
+.nextCover img[hidden],.nextStripItem img[hidden] {display:none;}
 .nextStrip {display:flex;flex:0 0 auto;align-items:center;gap:.42vw;margin:0;}
 .nextStripItem {
   display:block;flex:0 0 5.1vw;width:5.1vw;height:5.1vw;

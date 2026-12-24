@@ -2259,11 +2259,12 @@ async function _loadUpNext(currentKey) {
   }
 }
 
-let _videoUpNextCache = { revision: 0, ready: false, artRevision: 0, tracks: [] };
+let _videoUpNextCache = { revision: 0, ready: false, artRevision: 0, tracks: [], checkedAt: 0 };
 function _videoUpNext() {
   const ready = trackDJ?.status()?.catalog === "ready";
   const artRevision = (trackDJ?.albumRevision() || 0) + ":" + _externalVideoMetadata.revision();
-  if (_videoUpNextCache.revision === _videoQueueRevision && _videoUpNextCache.ready === ready && _videoUpNextCache.artRevision === artRevision)
+  if (_videoUpNextCache.revision === _videoQueueRevision && _videoUpNextCache.ready === ready && _videoUpNextCache.artRevision === artRevision &&
+      (_videoUpNextCache.tracks.every(t => t.artUrl) || Date.now()-_videoUpNextCache.checkedAt < 2000))
     return { available: true, reason: "", tracks: _videoUpNextCache.tracks };
   const tracks = _videoMode.clips.slice(_videoMode.index+1,_videoMode.index+1+VIDEO_UP_NEXT).map(clip => {
     const labels = _videoLabels(clip.fileName,clip.title);
@@ -2272,7 +2273,7 @@ function _videoUpNext() {
       album: album?.album || "", artUrl: album?.artUrl || "",
       source: clip.manual ? "manual" : "dj" };
   });
-  _videoUpNextCache = { revision: _videoQueueRevision, ready, artRevision, tracks };
+  _videoUpNextCache = { revision: _videoQueueRevision, ready, artRevision, tracks, checkedAt: Date.now() };
   return { available: true, reason: "", tracks };
 }
 

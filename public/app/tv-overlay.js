@@ -9,6 +9,7 @@
   const timeZone = "America/Kentucky/Louisville";
   let lastRatingKey = "", lastMediaType = "", lastQueueKey = "", visibleAudio = false, visibleQueue = false, paused = true, baselineMs = 0, baselineAt = 0, lengthMs = 0;
   let queueLoading = false, queueFetchedAt = 0;
+  let renderedQueue = "";
   let verifiedQueue = []; // Only items returned from the active playback queue.
 
   function formatTime(ms) {
@@ -46,25 +47,32 @@
   function renderQueue(payload) {
     const tracks = Array.isArray(payload?.tracks) ? payload.tracks : [];
     const available = payload?.available === true;
+    const tv = lastMediaType === "video";
+    const signature = JSON.stringify([tv,available,tracks.slice(0,4)]);
+    if (signature === renderedQueue) return;
+    renderedQueue = signature;
     const first = tracks[0];
     title.textContent = first?.title || (available ? "Nothing queued" : "Queue unavailable");
     artist.textContent = first?.artist || "";
     title.title = first?.title || "";
     const url = safeArt(first?.artUrl);
-    const tv = lastMediaType === "video";
     const shell = $("nextCover");
-    shell.classList.toggle("missingCover", tv && !!first && !url);
-    featured.onerror = () => {
-      featured.hidden = true;
-      shell.classList.toggle("missingCover", tv && !!first);
-    };
+    featured.hidden = true;
+    shell.classList.toggle("missingCover", tv && !!first);
+    featured.onload = featured.onerror = null;
     if (url) {
+      const reveal = () => {
+        if (featured.getAttribute("src") !== url || !featured.naturalWidth) return;
+        featured.hidden = false; shell.classList.remove("missingCover");
+      };
+      featured.onload = reveal;
+      featured.onerror = () => {
+        if (featured.getAttribute("src") !== url) return;
+        featured.hidden = true; shell.classList.toggle("missingCover", tv && !!first);
+      };
       featured.src = url;
-      featured.hidden = false;
-    } else {
-      featured.removeAttribute("src");
-      featured.hidden = true;
-    }
+      if (featured.complete) reveal();
+    } else featured.removeAttribute("src");
     strip.replaceChildren();
     // Three more sleeves after the identified next track: four covers total.
     // Preserve the real Plex play queue order; no playlist guessing.
@@ -74,14 +82,19 @@
       item.title = [track.title, track.artist].filter(Boolean).join(" — ");
       const img = document.createElement("img");
       const coverUrl = safeArt(track.artUrl);
+      img.hidden = true;
+      item.classList.toggle("missingCover", !coverUrl || tv);
       if (coverUrl) {
-        img.src = coverUrl;
         img.alt = "Upcoming: " + (track.title || "song");
-        img.onerror = () => item.classList.add("missingCover");
-      } else {
-        img.alt = "Album artwork unavailable";
-        item.classList.add("missingCover");
-      }
+        const reveal = () => {
+          if (!img.naturalWidth) return;
+          img.hidden = false; item.classList.remove("missingCover");
+        };
+        img.onload = reveal;
+        img.onerror = () => { img.hidden = true; item.classList.add("missingCover"); };
+        img.src = coverUrl;
+        if (img.complete) reveal();
+      } else img.alt = "Album artwork unavailable";
       item.appendChild(img);
       strip.appendChild(item);
     }
@@ -90,7 +103,7 @@
   async function updateQueue(force = false) {
     if (queueLoading || !visibleQueue) return;
     const now = Date.now();
-    const refreshMs = lastMediaType === "video" && verifiedQueue.length < 4 ? 2000 : 12000;
+    const refreshMs = lastMediaType === "video" && (verifiedQueue.length < 4 || verifiedQueue.some(t => !safeArt(t.artUrl))) ? 2000 : 12000;
     if (!force && now - queueFetchedAt < refreshMs) return;
     queueLoading = true;
     queueFetchedAt = now;

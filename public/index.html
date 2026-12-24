@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>RSVP Radio</title>
-  <link rel="stylesheet" href="/styles.css?v=tv-queue-2" />
-  <link rel="stylesheet" href="/tv-refined.css?v=tv-sleeve-1" />
+  <link rel="stylesheet" href="/styles.css?v=tv-presentation-3" />
+  <link rel="stylesheet" href="/tv-refined.css?v=tv-presentation-3" />
 </head>
 <body>
 
@@ -19,6 +19,7 @@
     <img id="artDay" class="artBg" alt="" aria-hidden="true" />
     <img id="artNight" class="artBg" alt="" aria-hidden="true" />
     <div id="blackHold" class="blackHold"></div>
+    <canvas id="videoBackdrop" class="videoBackdrop" width="240" height="135" aria-hidden="true"></canvas>
     <video id="musicVideo" class="musicVideo" playsinline></video>
     <div class="artFx" aria-hidden="true"></div>
     <!-- Restrict TV-specific shading to video mode; avoid darkening Radio artwork. -->
@@ -167,11 +168,11 @@
   -->
   <script src="/runtime-config.js"></script>
   <script src="/app/constants.js"></script>
-  <script src="/app/background.js?v=video-levels-1"></script>
+  <script src="/app/background.js?v=tv-presentation-3"></script>
   <script src="/app/lights.js"></script>
-  <script src="/app/tv-overlay.js?v=video-metadata-1"></script>
+  <script src="/app/tv-overlay.js?v=tv-presentation-3"></script>
   <script src="/app/title-fit.js"></script>
-  <script src="/app/player.js?v=video-levels-1"></script>
+  <script src="/app/player.js?v=tv-presentation-3"></script>
   <script src="/app/main.js"></script>
 
 </body>

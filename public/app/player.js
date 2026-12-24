@@ -72,16 +72,23 @@ function _showCard(on) {
 }
 
 function _setArt(url) {
-  if (url) {
-    _el.img.onerror = () => { _el.img.style.display = "none"; _el.ph.style.display = "grid"; };
-    _el.img.src          = url;
-    _el.img.style.display = "block";
-    _el.ph.style.display  = "none";
-  } else {
-    _el.img.removeAttribute("src");
-    _el.img.style.display = "none";
-    _el.ph.style.display  = "grid";
-  }
+  const img = _el.img;
+  img.style.display = "none";
+  _el.ph.style.display = "grid";
+  img.onload = img.onerror = null;
+  if (!url) { img.removeAttribute("src"); return; }
+  const reveal = () => {
+    if (img.getAttribute("src") !== url || !img.naturalWidth) return;
+    img.style.display = "block";
+    _el.ph.style.display = "none";
+  };
+  img.onload = reveal;
+  img.onerror = () => {
+    if (img.getAttribute("src") !== url) return;
+    img.style.display = "none"; _el.ph.style.display = "grid";
+  };
+  img.src = url;
+  if (img.complete) reveal();
 }
 
 let _originalDisplayTitle = "";

@@ -262,6 +262,36 @@ function startBackgroundTimers() {
 
 const _musicVideo   = document.getElementById("musicVideo");
 const _blackHold    = document.getElementById("blackHold");
+const _videoBackdrop = document.getElementById("videoBackdrop");
+let _backdropTimer = null, _backdropTime = -1;
+// Reuse the single decoded video, not a second audio/video stream.
+// Low-resolution samples are enough for a soft side fill.
+function _stopVideoBackdrop() {
+  if (_backdropTimer !== null) clearInterval(_backdropTimer);
+  _backdropTimer = null; _backdropTime = -1;
+  _stage.classList.remove("videoPillarbox");
+}
+function _startVideoBackdrop(token) {
+  _stopVideoBackdrop();
+  const w = _musicVideo.videoWidth, h = _musicVideo.videoHeight;
+  if (!_videoBackdrop || !w || !h || w/h > 1.5) return;
+  let ctx;
+  try { ctx = _videoBackdrop.getContext("2d", {alpha:false}); } catch (_) { return; }
+  if (!ctx) return;
+  const cw = _videoBackdrop.width, ch = _videoBackdrop.height;
+  const sourceH = Math.min(h,w*ch/cw), sourceW = Math.min(w,h*cw/ch);
+  const paint = () => {
+    if (_cleanupToken !== token || !_inMusicMode || _musicEnded) { _stopVideoBackdrop(); return; }
+    if (_musicVideo.readyState < 2 || _musicVideo.currentTime === _backdropTime) return;
+    try {
+      ctx.drawImage(_musicVideo,(w-sourceW)/2,(h-sourceH)/2,sourceW,sourceH,0,0,cw,ch);
+      _backdropTime = _musicVideo.currentTime;
+      _stage.classList.add("videoPillarbox");
+    } catch (_) { _stopVideoBackdrop(); }
+  };
+  _backdropTimer = setInterval(paint,250);
+  paint();
+}
 let _inMusicMode    = false;
 let _musicActiveKey = null;
 let _cleanupToken   = 0;
@@ -323,6 +353,7 @@ async function _reportPlaybackEvent(route, body, token) {
 // the browser is in audio mode — Plexamp stays paused, no music plays.
 function failMusicVideoMode(mediaUrl, playbackId = "") {
   ++_cleanupToken;
+  _stopVideoBackdrop();
   if (mediaUrl) _failedUrls.set(_videoInstance(mediaUrl, playbackId), Date.now()); // cooldown this occurrence
   if (_failedUrls.size > 100) _failedUrls.delete(_failedUrls.keys().next().value);
   _inMusicMode    = false;
@@ -360,6 +391,7 @@ async function enterMusicVideoMode(mediaUrl, playerState = "playing", playbackId
   _showBlackHold(true);
 
   const myToken = ++_cleanupToken;
+  _stopVideoBackdrop();
 
   if (_inMusicMode && _musicActiveKey !== instance) {
     // Hard stop old video audio immediately — don't wait for fade
@@ -391,6 +423,7 @@ async function enterMusicVideoMode(mediaUrl, playerState = "playing", playbackId
     if (_cleanupToken !== myToken) return;
     clearTimeout(loadTimer);
     _musicEnded = true;
+    _stopVideoBackdrop();
     console.log("[bg] Video ended naturally");
     // Correlated acknowledgements make retries safe, including repeated media.
     _reportPlaybackEvent("/api/log", { event: "ended", mediaUrl, playbackId }, myToken);
@@ -409,6 +442,7 @@ async function enterMusicVideoMode(mediaUrl, playerState = "playing", playbackId
 
   _musicVideo.addEventListener("loadedmetadata", function onMeta() {
     if (_cleanupToken !== myToken) return;
+    _startVideoBackdrop(myToken);
     if (_musicDesiredPaused) {
       // A successfully loaded but intentionally paused clip is not a failure.
       clearTimeout(loadTimer);
@@ -479,6 +513,7 @@ function exitMusicVideoMode() {
   if (!_inMusicMode) return;
   _stage.classList.remove("videoMode");
   const myToken = ++_cleanupToken; // invalidate pending listeners and old cleanup
+  _stopVideoBackdrop();
   _inMusicMode    = false;
   _musicActiveKey = null;
   _musicEnded     = false;

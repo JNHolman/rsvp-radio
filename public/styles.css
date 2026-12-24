@@ -72,6 +72,14 @@ html, body {
   pointer-events: none;
 }
 .musicVideo.on { opacity: 1; }
+/* Real 4:3 source only: fill side space without changing the main image.
+   The 240x135 canvas reuses decoded frames; no second media player. */
+.videoBackdrop {
+  position:absolute;inset:0;width:100%;height:100%;pointer-events:none;
+  opacity:0;filter:blur(20px) brightness(.58) saturate(.90);transform:scale(1.12);
+}
+.stage.videoMode.videoPillarbox .videoBackdrop {opacity:1;}
+.stage.videoMode.videoPillarbox .musicVideo {background:transparent;}
 
 /* Legacy ambient-video vignetting and top/bottom fade masks were removed.
    They were designed before the approved RSVP day/night artwork and caused
