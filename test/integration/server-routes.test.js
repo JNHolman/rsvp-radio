@@ -68,3 +68,28 @@ test("/api/exit allows the local kiosk even when EXIT_API_TOKEN is set", async (
     await server.stop();
   }
 });
+test("/art permits short private browser caching without exposing other hosts", async () => {
+  const http = require("node:http");
+  const plex = http.createServer((req, res) => {
+    if (req.url.startsWith("/library/metadata/17/thumb")) {
+      res.setHeader("Content-Type", "image/jpeg");
+      return res.end("test-art");
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise(resolve => plex.listen(0, "127.0.0.1", resolve));
+  const origin = "http://127.0.0.1:" + plex.address().port;
+  let server;
+  try {
+    server = await startServer({ PUBLIC_DIR: makePublicDir({ withAssets: true }), PLEX_BASE: origin });
+    const allowed = await fetch(server.baseUrl + "/art?url=" + encodeURIComponent(origin + "/library/metadata/17/thumb"));
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.headers.get("cache-control"), "private, max-age=300");
+    assert.equal(await allowed.text(), "test-art");
+    const denied = await fetch(server.baseUrl + "/art?url=" + encodeURIComponent("http://example.invalid/library/metadata/17/thumb"));
+    assert.equal(denied.status, 403);
+  } finally {
+    if (server) await server.stop();
+    await new Promise(resolve => plex.close(resolve));
+  }
+});

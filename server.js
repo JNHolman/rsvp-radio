@@ -3215,7 +3215,8 @@ app.get("/art", async (req, res) => {
     const r = await fetchWithTimeout(upstream.url, 4000);
     if (!r.ok) return res.status(r.status).send("art_fetch_failed");
     res.setHeader("Content-Type", r.headers.get("content-type") || "image/jpeg");
-    res.setHeader("Cache-Control", "no-store");
+    // Reuse queued artwork when that track becomes current; cache only in the requesting browser.
+    res.setHeader("Cache-Control", "private, max-age=300");
     res.send(Buffer.from(await r.arrayBuffer()));
   } catch {
     res.status(502).send("art_fetch_failed");

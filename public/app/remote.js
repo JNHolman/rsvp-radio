@@ -103,19 +103,48 @@ function row(clip, subtitle, actions) {
   const buttons = document.createElement("div"); buttons.className = "actions"; buttons.append(...actions);
   item.append(label, buttons); return item;
 }
-function renderQueue() {
+let queueRenderGeneration = 0;
+async function renderQueue() {
+  const generation = ++queueRenderGeneration;
   renderedRevision = queue.revision;
-  $("queueCount").textContent = queue.clips.length ? (queue.index + 1) + " of " + queue.clips.length : "Empty";
+  const index = queue.index ?? -1;
+  const clips = queue.clips;
+  const upcoming = clips.slice(index + 1);
+  $("queueCount").textContent = upcoming.length + " upcoming";
   const list = $("queueList");
-  list.replaceChildren(...queue.clips.map((clip, index) => row(clip,
-    index === queue.index ? queue.active ? "Current" : "Resume position" : index < queue.index ? "Played" : "Upcoming",
-    [control("Play", () => edit("play", { index })),
-      ...(index > queue.index ? [
-        control("↑", () => edit("move", { index, to: index - 1 }), index === queue.index + 1),
-        control("↓", () => edit("move", { index, to: index + 1 }), index === queue.clips.length - 1),
-        control("Remove", () => edit("remove", { index })),
-      ] : [])])));
-  if (!queue.clips.length) list.textContent = "Select TV or choose a neighborhood."
+  function draw(metadata = []) {
+    if (generation !== queueRenderGeneration || tab !== "queue" || renderedRevision !== queue.revision) return;
+    list.replaceChildren(...upcoming.map((clip, offset) => {
+      const i = index + 1 + offset;
+      const meta = metadata[offset];
+      const matched = meta && String(meta.ratingKey) === String(clip.ratingKey);
+      const item = row(matched ? { ...clip, title: meta.title || clip.title } : clip,
+        matched ? meta.artist || "Upcoming" : "Upcoming",
+        [control("Play", () => edit("play", { index: i })),
+         control("↑", () => edit("move", { index: i, to: i - 1 }), offset === 0),
+         control("↓", () => edit("move", { index: i, to: i + 1 }), i === clips.length - 1),
+         control("Remove", () => edit("remove", { index: i }))]);
+      item.classList.add("queue-track");
+      const artwork = document.createElement("div");
+      artwork.className = "queue-art"; artwork.textContent = "RSVP";
+      if (matched && meta.artUrl?.startsWith("/")) {
+        const img = document.createElement("img"); img.alt = ""; img.src = meta.artUrl;
+        img.onerror = () => { artwork.textContent = "RSVP"; };
+        artwork.replaceChildren(img);
+      }
+      item.prepend(artwork);
+      return item;
+    }));
+    if (!upcoming.length) list.textContent = clips.length ? "No upcoming videos." : "Select TV or choose a neighborhood.";
+  }
+  draw();
+  const previous = clips.slice(0, Math.max(0, index));
+  $("history").hidden = !previous.length;
+  $("historyTitle").textContent = "Previous videos (" + previous.length + ")";
+  $("historyList").replaceChildren(...previous.map((clip, i) => row(clip, "Earlier", [control("Play", () => edit("play", { index: i }))])));
+  if (queue.active && upcoming.length) {
+    try { const result = await api("/api/up-next"); draw(result.available ? result.tracks : []); } catch {}
+  }
 }
 function switchTab(next) {
   tab = next;
@@ -137,6 +166,7 @@ async function items(key) {
 async function browse() {
   const generation = ++queryGeneration;
   const query = $("search").value.toLowerCase().trim();
+  $("playlists").hidden = !!query;
   $("listTitle").textContent = query ? "Search results" : shortPlaylist(playlists.find(p => p.ratingKey === selected)?.title) || "Choose a neighborhood";
   $("playList").hidden = !selected || !!query;
   if (!query && !selected) { $("library").replaceChildren(); return; }
@@ -173,7 +203,18 @@ function renderPlaylists() {
 }
 $("playList").onclick = () => command("/admin/video/play/" + selected, { autoProgram: true });
 let searchTimer;
-$("search").oninput = () => { ++queryGeneration; clearTimeout(searchTimer); searchTimer = setTimeout(browse, 300); };
+$("search").oninput = () => {
+  ++queryGeneration;
+  clearTimeout(searchTimer);
+  const searching = !!$("search").value.trim();
+  $("playlists").hidden = searching;
+  if (searching) {
+    $("listTitle").textContent = "Search results";
+    $("playList").hidden = true;
+    $("library").textContent = "Searching…";
+    searchTimer = setTimeout(browse, 300);
+  } else browse();
+};
 $("art").onerror = () => { $("art").hidden = true; $("artFallback").hidden = false; };
 async function init() {
   await refresh();

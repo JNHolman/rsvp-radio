@@ -82,7 +82,8 @@
   async function updateQueue(force = false) {
     if (queueLoading || !visibleQueue) return;
     const now = Date.now();
-    if (!force && now - queueFetchedAt < 12000) return;
+    const refreshMs = lastMediaType === "video" && verifiedQueue.length < 4 ? 2000 : 12000;
+    if (!force && now - queueFetchedAt < refreshMs) return;
     queueLoading = true;
     queueFetchedAt = now;
     const capturedKey = lastQueueKey;
