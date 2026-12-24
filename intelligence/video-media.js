@@ -102,7 +102,7 @@ function resolveAppleRecording(results,labels) {
     return [name,first].some(x=>normal(x)===a) && appleTitle(rec.trackName,a)===t &&
       typeof rec.collectionName==="string" && !!appleArtUrl(rec.artworkUrl100);
   });
-  const original=matching.filter(rec=>!/(?:greatest hits|best of|the essential|anthology|compilation)/i.test(rec.collectionName));
+  const original=matching.filter(rec=>!/\b(?:greatest hits|best of|essential|anthology|compilation)\b/i.test(rec.collectionName));
   const byAlbum=new Map();
   for (const rec of original) {
     const album=rec.collectionName;

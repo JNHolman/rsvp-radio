@@ -60,6 +60,8 @@ test("Apple metadata matches the five observed videos and rejects artist, remix 
     assert.match(r.artwork,/400x400bb\.jpg$/);
   }
   const row=cases[0][1][0];
+  const usher=cases[3];
+  assert.equal(resolveAppleRecording([...usher[1],{...usher[1][0],collectionName:"Essential: Soul Love"}],labelsForVideo(usher[0])).album,"My Way");
   const labels=labelsForVideo("Ari Lennox - Pressure (Dirty).mp4");
   assert.equal(resolveAppleRecording([{...row,artistName:"Other"}],labels),null);
   assert.equal(resolveAppleRecording([{...row,trackName:"Pressure (Remix)"}],labels),null);
