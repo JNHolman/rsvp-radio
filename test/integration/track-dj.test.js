@@ -403,6 +403,6 @@ test("video art misses search the owned Plex catalog without delaying playback",
   await delay(10);
   assert.deepEqual(queries,["Know What"]);
   assert.deepEqual(lookup.find("Donell Jones ft. Lisa Left Eye Lopes","U Know What's Up (Dirty)"),
-    {album:"Where I Wanna Be",thumb:"/library/metadata/17/thumb"});
+    {album:"Where I Wanna Be",thumb:"/library/metadata/17/thumb",title:"U Know What’s Up"});
   assert.equal(lookup.revision(),1);
 });

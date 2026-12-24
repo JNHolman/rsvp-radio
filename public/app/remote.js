@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const shortPlaylist = value => String(value || "").replace(/^RSVP TV\s*[-–]\s*/i, "");
 let state = {}, queue = { clips: [], revision: null }, playlists = [], selected = "", tab = "browse";
-let busy = false, polling = false, dragging = false, queryGeneration = 0, renderedRevision = null;
+let busy = false, polling = false, dragging = false, queryGeneration = 0, renderedRevision = null, renderedArtRevision = null;
 const cache = new Map();
 
 async function api(path, body) {
@@ -32,7 +32,7 @@ async function refresh() {
     queue = { ...queue, ...nextQueue };
     state = nextState;
     renderNow();
-    if (tab === "queue" && renderedRevision !== queue.revision) renderQueue();
+    if (tab === "queue" && (renderedRevision !== queue.revision || renderedArtRevision !== queue.artRevision)) renderQueue();
   } catch (error) { message("Connection unavailable: " + error.message); }
   finally { polling = false; }
 }
@@ -108,6 +108,7 @@ let queueRenderGeneration = 0;
 async function renderQueue() {
   const generation = ++queueRenderGeneration;
   renderedRevision = queue.revision;
+  renderedArtRevision = queue.artRevision;
   const index = queue.index ?? -1;
   const clips = queue.clips;
   const upcoming = clips.slice(index + 1);

@@ -93,7 +93,7 @@ function createAlbumLookup(get, catalogSongs, clock = Date.now) {
   const cache = new Map(), pending = new Set();
   let revision = 0;
   function find(artist, title) {
-    const direct = albumInfoFor(catalogSongs(), artist, title);
+    const direct = albumInfoFor(catalogSongs(), artist, title, true);
     if (direct) return direct;
     const key = JSON.stringify([artist, title]);
     const old = cache.get(key);
@@ -113,11 +113,11 @@ function createAlbumLookup(get, catalogSongs, clock = Date.now) {
           if (track.type !== "track") continue;
           candidates.set(String(track.ratingKey), {
             artist: track.originalTitle || track.grandparentTitle,
-            title: track.title, album: track.parentTitle,
+            title: track.title, displayTitle:track.title, album: track.parentTitle,
             albumThumb: track.parentThumb || track.thumb,
           });
         }
-        result = albumInfoFor([...catalogSongs(), ...candidates.values()], artist, title);
+        result = albumInfoFor([...catalogSongs(), ...candidates.values()], artist, title, true);
         if (result) break;
       }
       return result;

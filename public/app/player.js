@@ -73,6 +73,7 @@ function _showCard(on) {
 
 function _setArt(url) {
   if (url) {
+    _el.img.onerror = () => { _el.img.style.display = "none"; _el.ph.style.display = "grid"; };
     _el.img.src          = url;
     _el.img.style.display = "block";
     _el.ph.style.display  = "none";
@@ -257,7 +258,7 @@ async function poll() {
       _prev.ratingKey = ratingKey;
       _prev.playbackId = playbackId;
       _setSurface(true);
-      await enterMusicVideoMode(mediaUrl, playerState || "playing", playbackId);
+      await enterMusicVideoMode(mediaUrl, playerState || "playing", playbackId, media.volumeGain);
     } else if (sameVideo && !localEnded && !localVideoFailed) {
       syncMusicVideoState(mediaUrl, playbackId, playerState);
     } else if (!isVideo && _prev.isVideo) {

@@ -39,6 +39,7 @@ const blendPolicy = require("./intelligence/blend-policy");
 const videoRecovery = require("./intelligence/video-recovery");
 const videoEvent = require("./intelligence/video-event");
 const videoProgramming = require("./intelligence/video-programming");
+const videoMedia = require("./intelligence/video-media");
 const automationPolicy = require("./intelligence/automation-policy");
 const laneSteering = require("./intelligence/lane-steering");
 const plexParser  = require("./intelligence/plex-parser");
@@ -1508,19 +1509,17 @@ async function exitVideoMode(reason) {
 // convention, or where Plex exposes the item as <Track> rather than <Video>)
 // falls back to the element's tag attributes — title and grandparentTitle —
 // so the card never shows a blank artist when Plex actually knows it.
-function _videoLabels(partFile, tagTitle = "", tagArtist = "") {
-  let artist = "", title = "", lookupTitle = "";
-  if (partFile) {
-    const base = partFile.replace(/^.*[\/\\]/, "").replace(/\.[^.]+$/, "");
-    const i = base.indexOf(" - ");
-    if (i !== -1) {
-      artist = base.slice(0,i).trim();
-      lookupTitle = base.slice(i+3).trim();
-      title = lookupTitle.replace(/(\s*\([^)]*\))+\s*$/, "").replace(/\s{2,}/g, " ").trim();
-    } else title = base;
-  }
-  return { artist: artist || tagArtist, title: title || tagTitle || "Video",
-    lookupTitle: lookupTitle || tagTitle || title };
+const _videoLabels = videoMedia.labelsForVideo;
+const _videoMediaManifest = videoMedia.readVideoMediaManifest(process.env.VIDEO_MEDIA_PATH || path.join(__dirname,"data","video-media.json"));
+const _externalVideoMetadata = videoMedia.createExternalMetadata();
+function _videoPresentation(labels, file) {
+  const verified = _videoMediaManifest.metadata(file);
+  if (verified) return {...verified,artUrl:"/video-cover/"+verified.releaseGroup};
+  const local = trackDJ?.status()?.catalog === "ready" ? trackDJ.albumInfo(labels.artist,labels.lookupTitle) : null;
+  const art = local && !/www\.|https?:\/\/|\.com\b/i.test(local.album || "") ? buildPlexArtUrl(local.thumb) : "";
+  if (art) return {...local,artUrl:"/art?url="+encodeURIComponent(art)};
+  const external = process.env.RSVP_INTEGRATION_TEST === "1" ? null : _externalVideoMetadata.find(labels);
+  return external ? {...external,artUrl:"/video-cover/"+external.releaseGroup} : null;
 }
 
 async function _fetchVideoMeta(ratingKey) {
@@ -1540,7 +1539,8 @@ async function _fetchVideoMeta(ratingKey) {
 
     const labels = _videoLabels(partFile, tagTitle, tagArtist);
     const duration = parseInt(attr(xml, /<Part\b[^>]*\bduration="(\d+)"/i) || attr(item, /\bduration="(\d+)"/i) || "0", 10) || 0;
-    return { ratingKey: String(ratingKey), ...labels, thumb, duration };
+    const bytes = Number(attr(xml, /<Part\b[^>]*\bsize="(\d+)"/i)) || 0;
+    return { ratingKey: String(ratingKey), ...labels, thumb, duration, fileName:partFile, bytes };
   } catch { return null; }
 }
 
@@ -1560,24 +1560,23 @@ async function _videoModeState({ bass, energy }) {
   }
   // A late metadata response must not combine the previous clip with a new playback ID.
   if (playbackId !== videoEvent.activePlaybackId(_videoMode)) return _videoMode.active ? lastState : _idleState({ bass, energy, error: "" });
-  if (meta && !meta.albumInfo && trackDJ?.status()?.catalog === "ready") {
-    meta.albumInfo = trackDJ.albumInfo(meta.artist, meta.lookupTitle);
-  }
-  const albumInfo = meta?.albumInfo;
-  const plexArt = albumInfo ? buildPlexArtUrl(albumInfo.thumb) : "";
+  const labels = meta || _videoLabels(clip.fileName,clip.title);
+  const albumInfo = _videoPresentation(labels, meta?.fileName || clip.fileName);
+  const volumeGain = _videoMediaManifest.volume(meta?.fileName || clip.fileName,meta?.bytes);
   const paused  = !!_videoMode.paused;
   return {
     appState: paused ? "VIDEO_PAUSED" : "VIDEO_PLAYING",
     media: {
       type:         "video",
       playerState:  paused ? "paused" : "playing",
-      title:        (meta && meta.title)  || clip.title || "Video",   // line 1: song
-      artist:       (meta && meta.artist) || "",                       // line 2: artist
+      title:        albumInfo?.title || labels.title,
+      artist:       albumInfo?.artist || labels.artist,
       album:        albumInfo?.album || "",                            // matched music album, not playlist
       neighborhood: videoProgramming.neighborhoodForTitle(_videoMode.playlistTitle)?.name || "",
       ratingKey,
       playbackId,
-      artUrl:       plexArt ? `/art?url=${encodeURIComponent(plexArt)}` : "",
+      artUrl:       albumInfo?.artUrl || "",
+      volumeGain,
       mediaUrl:     ratingKey ? `/media/${ratingKey}` : "",
       viewOffsetMs: _videoMode.positionMs || 0,
       durationMs: _videoMode.durationMs || (meta && meta.duration) || 0,
@@ -2263,15 +2262,14 @@ async function _loadUpNext(currentKey) {
 let _videoUpNextCache = { revision: 0, ready: false, artRevision: 0, tracks: [] };
 function _videoUpNext() {
   const ready = trackDJ?.status()?.catalog === "ready";
-  const artRevision = trackDJ?.albumRevision() || 0;
+  const artRevision = (trackDJ?.albumRevision() || 0) + ":" + _externalVideoMetadata.revision();
   if (_videoUpNextCache.revision === _videoQueueRevision && _videoUpNextCache.ready === ready && _videoUpNextCache.artRevision === artRevision)
     return { available: true, reason: "", tracks: _videoUpNextCache.tracks };
   const tracks = _videoMode.clips.slice(_videoMode.index+1,_videoMode.index+1+VIDEO_UP_NEXT).map(clip => {
     const labels = _videoLabels(clip.fileName,clip.title);
-    const album = ready ? trackDJ.albumInfo(labels.artist,labels.lookupTitle) : null;
-    const art = album ? buildPlexArtUrl(album.thumb) : "";
-    return { ratingKey: String(clip.ratingKey), title: labels.title, artist: labels.artist,
-      album: album?.album || "", artUrl: art ? "/art?url="+encodeURIComponent(art) : "",
+    const album = _videoPresentation(labels,clip.fileName);
+    return { ratingKey: String(clip.ratingKey), title: album?.title || labels.title, artist: album?.artist || labels.artist,
+      album: album?.album || "", artUrl: album?.artUrl || "",
       source: clip.manual ? "manual" : "dj" };
   });
   _videoUpNextCache = { revision: _videoQueueRevision, ready, artRevision, tracks };
@@ -2588,7 +2586,7 @@ app.get("/admin/video/items/:playlistKey", async (req, res) => {
 
 app.get("/admin/video/queue", (req, res) => {
   res.json({
-    ok: true, revision: _videoQueueRevision, owner: _roomOwner,
+    ok: true, revision: _videoQueueRevision, artRevision: (trackDJ?.albumRevision() || 0) + ":" + _externalVideoMetadata.revision(), owner: _roomOwner,
     active: _videoMode.active, paused: _videoMode.paused, transitioning: !!(_radioReturn || _videoTransitionInFlight),
     playlistKey: _videoMode.playlistKey, title: _videoMode.playlistTitle,
     index: _videoMode.index, repeat: _videoMode.repeat, shuffle: _videoMode.shuffle, adaptive: _videoMode.adaptive, autoProgram: _videoMode.autoProgram,
@@ -3203,6 +3201,12 @@ app.post("/video-failed", async (req, res) => {
 });
 
 // Art proxy — locked to Plex host only
+// Only album-cover images from an identified public release group; no audio.
+app.get("/video-cover/:group", (req,res) => {
+  if (!videoMedia.UUID.test(req.params.group)) return res.status(400).end();
+  res.setHeader("Cache-Control","private, max-age=3600");
+  res.redirect(302,"https://coverartarchive.org/release-group/"+req.params.group+"/front-250");
+});
 app.get("/art", async (req, res) => {
   const rawUrl = req.query.url;
   if (!rawUrl) return res.status(400).send("missing url");

@@ -48,6 +48,7 @@ function profile(track, pool, verified) {
   const bpm = Number(tags.bpm);
   return {
     key, artist, title, family:pool.family, era:pool.era,
+    displayTitle: String(track.title || "").trim(),
     album: String(track.parentTitle || "").trim(),
     albumThumb: String(track.parentThumb || track.thumb || "").trim(),
     genre:labels(track.Genre).filter(g => !["other","music","unknown"].includes(g)),
@@ -62,7 +63,7 @@ function profile(track, pool, verified) {
 
 // The video library's poster may be a pool logo or a frame. Use the
 // local music edition only when the artist, song and album are unambiguous.
-function albumInfoFor(songs, artist, title) {
+function albumInfoFor(songs, artist, title, includeTitle = false) {
   const artistKey = value => normalize(value).replace(/\s+(?:feat\.?|ft\.?|featuring)\s+/g, ",")
     .replace(/\s*&\s*/g, ",").replace(/\s*,\s*/g, ",");
   const leadArtist = value => artistKey(value).split(",")[0];
@@ -83,7 +84,8 @@ function albumInfoFor(songs, artist, title) {
   if (new Set(matching.map(song => normalize(song.album))).size !== 1) return null;
   const withArt = matching.filter(song => song.albumThumb);
   if (new Set(withArt.map(song => song.albumThumb)).size !== 1) return null;
-  return { album: withArt[0].album, thumb: withArt[0].albumThumb };
+  return { album: withArt[0].album, thumb: withArt[0].albumThumb,
+    ...(includeTitle && withArt[0].displayTitle ? {title: withArt[0].displayTitle.replace(/(?:\s*[([](?:clean|dirty|explicit|radio edit|album version|request)[)\]])+$/i,"").trim()} : {}) };
 }
 
 function daypartFit(song, mode, hour) {

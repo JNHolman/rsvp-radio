@@ -340,7 +340,7 @@ function failMusicVideoMode(mediaUrl, playbackId = "") {
   if (mediaUrl) _reportPlaybackEvent("/video-failed", { mediaUrl, playbackId }, _cleanupToken);
 }
 
-async function enterMusicVideoMode(mediaUrl, playerState = "playing", playbackId = "") {
+async function enterMusicVideoMode(mediaUrl, playerState = "playing", playbackId = "", volumeGain = 1) {
   const instance = _videoInstance(mediaUrl, playbackId);
   if (_inMusicMode && _musicActiveKey === instance) return;
   // TV playback always takes priority over an in-progress solar reveal.
@@ -450,6 +450,7 @@ async function enterMusicVideoMode(mediaUrl, playerState = "playing", playbackId
   }, { once: true });
 
   // Set src AFTER listeners are attached
+  _musicVideo.volume = Number.isFinite(volumeGain) ? Math.max(0,Math.min(1,volumeGain)) : 1;
   _musicVideo.src = mediaUrl;
 }
 
