@@ -1,5 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
+const shortPlaylist = value => String(value || "").replace(/^RSVP TV\s*[-–]\s*/i, "");
 let state = {}, queue = { clips: [], revision: null }, playlists = [], selected = "", tab = "browse";
 let busy = false, polling = false, dragging = false, queryGeneration = 0, renderedRevision = null;
 const cache = new Map();
@@ -42,11 +43,12 @@ function renderNow() {
   const clip = queue.clips[queue.index];
   $("title").textContent = media.title || (queue.active ? clip?.title : "Nothing playing") || "Nothing playing";
   $("artist").textContent = media.artist || "";
-  $("album").textContent = video ? queue.title : radio ? media.album || "" : clip ? "Saved queue · " + queue.title : "";
+  $("album").textContent = video || radio ? media.album || "" : clip ? "Saved queue · " + shortPlaylist(queue.title) : "";
   $("status").textContent = queue.transitioning ? "Switching playback" : queue.active ? queue.paused ? "TV paused" : queue.progressFresh ? (queue.autoProgram ? ("TV · " + (queue.daypart || "Auto DJ")) : "TV playing") : "TV · waiting for player" : radio ? "Radio playing" : queue.owner === "tv" ? "TV stopped" : "Radio";
+  $("neighborhood").textContent = queue.active ? queue.neighborhood || shortPlaylist(queue.title) : "";
   const art = media.artUrl || "";
   if (art && art.startsWith("/")) { if ($("art").getAttribute("src") !== art) $("art").src = art; $("art").hidden = false; $("artFallback").hidden = true; }
-  else { $("art").hidden = true; $("artFallback").hidden = false; }
+  else { $("art").hidden = true; $("artFallback").textContent = queue.active ? "RSVP TV" : "RSVP RADIO"; $("artFallback").hidden = false; }
   const duration = queue.active ? queue.durationMs : radio ? media.durationMs : 0;
   const elapsed = queue.active ? queue.positionMs : radio ? media.viewOffsetMs : 0;
   if (!dragging) {
@@ -135,7 +137,7 @@ async function items(key) {
 async function browse() {
   const generation = ++queryGeneration;
   const query = $("search").value.toLowerCase().trim();
-  $("listTitle").textContent = query ? "Search results" : playlists.find(p => p.ratingKey === selected)?.title || "Choose a playlist";
+  $("listTitle").textContent = query ? "Search results" : shortPlaylist(playlists.find(p => p.ratingKey === selected)?.title) || "Choose a neighborhood";
   $("playList").hidden = !selected || !!query;
   if (!query && !selected) { $("library").replaceChildren(); return; }
   $("library").textContent = "Loading videos…";
@@ -153,7 +155,7 @@ async function browse() {
     if (generation !== queryGeneration) return;
     $("library").replaceChildren(...matches.map(({ clip, playlist }) => {
       const payload = { playlistKey: playlist.ratingKey, ratingKey: clip.ratingKey };
-      return row(clip, playlist.title, [
+      return row(clip, shortPlaylist(playlist.title), [
         control("Play", () => command("/admin/video/play/" + playlist.ratingKey, { ratingKey: clip.ratingKey, autoProgram: true })),
         control("Play next", () => edit("next", payload)),
         control("+ Queue", () => edit("add", payload)),
@@ -164,7 +166,7 @@ async function browse() {
 }
 function renderPlaylists() {
   $("playlists").replaceChildren(...playlists.map(p => {
-    const button = control(p.title.replace(/^RSVP TV\s*[-–]\s*/i, ""), () => { selected = p.ratingKey; $("search").value = ""; renderPlaylists(); browse(); });
+    const button = control(shortPlaylist(p.title), () => { selected = p.ratingKey; $("search").value = ""; renderPlaylists(); browse(); });
     button.setAttribute("aria-pressed", p.ratingKey === selected);
     return button;
   }));

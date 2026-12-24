@@ -1456,12 +1456,13 @@ async function _fetchVideoMeta(ratingKey) {
     const partFile  = attr(xml, /<Part\b[^>]*\bfile="([^"]*)"/i);
 
     // Filename-first parse.
-    let artist = "", title = "";
+    let artist = "", title = "", lookupTitle = "";
     if (partFile) {
       const base = partFile.replace(/^.*[\/\\]/, "").replace(/\.[^.]+$/, "");
       const i = base.indexOf(" - ");
       if (i !== -1) {
         artist = base.slice(0, i).trim();
+        lookupTitle = base.slice(i + 3).trim();
         // strip trailing "(Clean)/(Dirty)/(Club)/..." tag(s) and collapse spaces
         title  = base.slice(i + 3).trim().replace(/(\s*\([^)]*\))+\s*$/, "").replace(/\s{2,}/g, " ").trim();
       } else {
@@ -1474,7 +1475,7 @@ async function _fetchVideoMeta(ratingKey) {
     if (!title)  title  = tagTitle;
 
     const duration = parseInt(attr(xml, /<Part\b[^>]*\bduration="(\d+)"/i) || attr(item, /\bduration="(\d+)"/i) || "0", 10) || 0;
-    return { ratingKey: String(ratingKey), title: title || "Video", artist, thumb, duration };
+    return { ratingKey: String(ratingKey), title: title || "Video", lookupTitle: lookupTitle || tagTitle || title, artist, thumb, duration };
   } catch { return null; }
 }
 
@@ -1494,7 +1495,11 @@ async function _videoModeState({ bass, energy }) {
   }
   // A late metadata response must not combine the previous clip with a new playback ID.
   if (playbackId !== videoEvent.activePlaybackId(_videoMode)) return _videoMode.active ? lastState : _idleState({ bass, energy, error: "" });
-  const plexArt = meta ? buildPlexArtUrl(meta.thumb) : "";
+  if (meta && meta.albumInfo === undefined && trackDJ?.status()?.catalog === "ready") {
+    meta.albumInfo = trackDJ.albumInfo(meta.artist, meta.lookupTitle);
+  }
+  const albumInfo = meta?.albumInfo;
+  const plexArt = albumInfo ? buildPlexArtUrl(albumInfo.thumb) : "";
   const paused  = !!_videoMode.paused;
   return {
     appState: paused ? "VIDEO_PAUSED" : "VIDEO_PLAYING",
@@ -1503,7 +1508,8 @@ async function _videoModeState({ bass, energy }) {
       playerState:  paused ? "paused" : "playing",
       title:        (meta && meta.title)  || clip.title || "Video",   // line 1: song
       artist:       (meta && meta.artist) || "",                       // line 2: artist
-      album:        _videoMode.playlistTitle || "",                    // line 3: playlist
+      album:        albumInfo?.album || "",                            // matched music album, not playlist
+      neighborhood: videoProgramming.neighborhoodForTitle(_videoMode.playlistTitle)?.name || "",
       ratingKey,
       playbackId,
       artUrl:       plexArt ? `/art?url=${encodeURIComponent(plexArt)}` : "",

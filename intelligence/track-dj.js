@@ -48,6 +48,8 @@ function profile(track, pool, verified) {
   const bpm = Number(tags.bpm);
   return {
     key, artist, title, family:pool.family, era:pool.era,
+    album: String(track.parentTitle || "").trim(),
+    albumThumb: String(track.parentThumb || track.thumb || "").trim(),
     genre:labels(track.Genre).filter(g => !["other","music","unknown"].includes(g)),
     mood:[...new Set([...labels(track.Mood), ...words(tags.mood)])],
     neighborhoods:(tags.neighborhoods || []).map(normalize),
@@ -56,6 +58,21 @@ function profile(track, pool, verified) {
     bpm:bpm >= 40 && bpm <= 240 ? bpm : 0,
     rating:Number(track.userRating) || 0,
   };
+}
+
+// The video library's poster may be a pool logo or a frame. Use the
+// local music edition only when the artist, song and album are unambiguous.
+function albumInfoFor(songs, artist, title) {
+  const artistKey = value => normalize(value).replace(/\s+(?:feat\.?|ft\.?|featuring)\s+/g, ",")
+    .replace(/\s*&\s*/g, ",").replace(/\s*,\s*/g, ",");
+  const titleKey = value => normalize(value).replace(/(?:\s*[([](?:clean|dirty|explicit|radio edit|album version|request)[)\]])+$/i, "").trim();
+  const a = artistKey(artist), b = titleKey(title);
+  if (!a || !b) return null;
+  const matching = [...songs].filter(song => artistKey(song.artist) === a && titleKey(song.title) === b && song.album);
+  if (new Set(matching.map(song => normalize(song.album))).size !== 1) return null;
+  const withArt = matching.filter(song => song.albumThumb);
+  if (new Set(withArt.map(song => song.albumThumb)).size !== 1) return null;
+  return { album: withArt[0].album, thumb: withArt[0].albumThumb };
 }
 
 function daypartFit(song, mode, hour) {
@@ -274,4 +291,4 @@ async function chooseRadio(options,pick) {
   return null;
 }
 
-module.exports = { source, profile, affinity, shortlist, choose, chooseRadio, radioProgram, radioLane, recordingMatches, radioLanes:Object.keys(RADIO_LANES), normalizeRadioRecent, RADIO_REPEAT_WINDOW };
+module.exports = { source, profile, albumInfoFor, affinity, shortlist, choose, chooseRadio, radioProgram, radioLane, recordingMatches, radioLanes:Object.keys(RADIO_LANES), normalizeRadioRecent, RADIO_REPEAT_WINDOW };

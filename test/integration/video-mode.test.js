@@ -85,6 +85,8 @@ test("video mode: list playlists, play, auto-advance, and Plexamp override", asy
     assert.equal(st.media.type, "video");
     assert.equal(st.media.mediaUrl, "/media/201", "first clip is active");
     assert.equal(st.media.artist, "Real Artist 201", "video card shows real clip metadata, not playlist name");
+    assert.equal(st.media.artUrl, "", "video thumbnail is not album artwork without a verified music match");
+    assert.equal(st.media.album, "", "playlist name is not an album");
 
     const firstPlaybackId = st.media.playbackId;
     assert.ok(firstPlaybackId);

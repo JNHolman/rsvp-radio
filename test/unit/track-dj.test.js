@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { source, profile, affinity, shortlist, choose, chooseRadio, radioProgram } = require("../../intelligence/track-dj");
+const { source, profile, albumInfoFor, affinity, shortlist, choose, chooseRadio, radioProgram } = require("../../intelligence/track-dj");
 const { cursor, catalog } = require("../../intelligence/plex-dj");
 const { buildClaudePickFn } = require("../../intelligence/lane-steering");
 
@@ -16,6 +16,16 @@ const run = {
   current:song("1"), history:[], records:{}, skips:0, random:() => 0, hour:17, mode:"rap",
   songs:[song("2"),song("3"),song("4",{family:"rap",era:2020,energy:5,mood:[],groove:[],neighborhoods:["club"]})],
 };
+
+test("video album information requires an exact local artist and recording match with unambiguous art", () => {
+  const a = song("1", {artist:"victoria monét, usher",title:"sos",album:"Jaguar II",albumThumb:"/library/metadata/1/thumb"});
+  const b = song("2", {...a,key:"2"});
+  assert.deepEqual(albumInfoFor([a,b],"Victoria Monét & Usher","SOS (Dirty)"),
+    {album:"Jaguar II",thumb:"/library/metadata/1/thumb"});
+  assert.equal(albumInfoFor([a],"Other Artist","SOS"),null);
+  assert.equal(albumInfoFor([a],"Victoria Monét & Usher","SOS (Remix)"),null);
+  assert.equal(albumInfoFor([a,{...b,album:"Compilation",albumThumb:"/library/metadata/2/thumb"}],"Victoria Monét, Usher","SOS"),null);
+});
 
 test("an evening boundary cannot displace a funk seed, but an explicit rap choice can", () => {
   assert.deepEqual(shortlist(run).map(row => row.song.key),["2","3"]);

@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { createMusicIngest } = require("./music-ingest");
-const { source, profile, chooseRadio, radioLane, recordingMatches, normalizeRadioRecent } = require("./track-dj");
+const { source, profile, albumInfoFor, chooseRadio, radioLane, recordingMatches, normalizeRadioRecent } = require("./track-dj");
 const { parseMusicTimeline, parseCurrentQueueContext, normalizeManagedQueue } = require("./plex-queue");
 
 function readProfiles(filename) {
@@ -528,6 +528,7 @@ function createPlexDJ({ base, player, target, onReceiverFailure = () => {}, toke
     },
     suspend() { epoch++; observed = ""; state("suspended"); },
     endSession() { epoch++; observed = ""; lastHeard = ""; nextCheck = 0; resetSession(); state("waiting"); },
+    albumInfo: (artist, title) => albumInfoFor(songs.values(), artist, title),
     status:() => ({...status, automatic:ingest?.status(), recentCount:recentKeys.length, lane, clean, skips:recentSkips().length, managedQueue:owner?.id || "", nextLane:status.nextLane || ""}),
   };
 }

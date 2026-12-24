@@ -15,7 +15,7 @@
 <section class="now" aria-label="Now playing">
 <div class="art"><img id="art" alt="" hidden><span id="artFallback">RSVP TV</span></div>
 <div class="now-title" id="status">Connecting…</div>
-<h2 id="title">—</h2><p class="muted" id="artist"></p><small id="album"></small>
+<h2 id="title">—</h2><p class="muted" id="artist"></p><small id="album"></small><p class="muted" id="neighborhood"></p>
 <label class="sr" for="seek">Playback position</label><input class="progress" id="seek" type="range" min="0" max="1" value="0" step="1000" disabled>
 <div class="times"><span id="elapsed">0:00</span><span id="duration">—</span></div>
 <div class="transport"><button id="prev" aria-label="Previous video">⏮</button><button id="play" class="primary">Play</button><button id="next" aria-label="Next video">⏭</button><button id="stop" aria-label="Stop TV">■</button></div>
@@ -30,6 +30,6 @@
 </section>
 <section id="queue" hidden><div class="section-title"><h3>Playback queue</h3><small id="queueCount"></small></div><div id="queueList"></div></section>
 </main>
-<script src="/app/remote.js?v=3"></script>
+<script src="/app/remote.js?v=4"></script>
 </body>
 </html>

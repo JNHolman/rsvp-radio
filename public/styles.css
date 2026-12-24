@@ -122,6 +122,8 @@ html, body {
   pointer-events: none;
 }
 .nowCard.on { opacity: 1; transform: translateY(0); }
+/* Video has no Up Next strip; anchor its shared card at the lower edge. */
+.stage.videoMode .nowCard { top:auto; bottom:5.2vh; height:auto; }
 
 .cover {
   width: 195px; height: 195px; border-radius: 18px;
