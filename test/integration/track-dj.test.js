@@ -302,8 +302,9 @@ test("a song selected from the music folders but not a playlist seeds DJ Intelli
   state.metadata={9:{ratingKey:"9",type:"track",title:"Seed",grandparentTitle:"Artist",Media:[{Part:[{file}]}]}};
   await run();
   assert.equal(dj.status().size,3);
-  assert.equal(state.puts.length,1);
-  assert.notEqual(state.items.at(-1),9);
+  assert.equal(state.puts.length,2);
+  assert.deepEqual(state.items.slice(1).sort((a,b)=>a-b),[1,2]);
+  assert.equal(dj.status().planned,2);
 });
 
 test("Radio fills three real upcoming songs, replans after a skip and puts manual requests first", async t => {
