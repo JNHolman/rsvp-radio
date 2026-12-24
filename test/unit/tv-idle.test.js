@@ -77,9 +77,10 @@ test("idle hides music overlay but retains global header; audio, pause, and vide
   assert.equal(stage.classList.contains("radio-idle"), false);
   assert.equal(el("upNext").classList.contains("on"), true);
 
-  render({media:{type:"video",playerState:"playing",ratingKey:"video1"}});
+  render({media:{type:"video",playerState:"playing",ratingKey:"video1",playbackId:"video-instance"}});
   assert.equal(stage.classList.contains("radio-idle"), false);
-  assert.equal(el("upNext").classList.contains("on"), false);
+  assert.equal(el("upNext").classList.contains("on"), true, "TV shares the four-cover Up Next strip");
+  assert.equal(el("nowExtras").classList.contains("on"), false, "Radio-only progress remains hidden in TV");
 
   render({media:{type:"idle",playerState:""}});
   assert.equal(stage.classList.contains("radio-idle"), true);
