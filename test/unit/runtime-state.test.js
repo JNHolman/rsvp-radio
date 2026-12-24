@@ -139,3 +139,16 @@ test("stopped TV retains its queue without restarting it, including during a Rad
   assert.equal(returning.radioReturn.id, "12345");
   assert.equal(returning.videoMode.active, false);
 });
+
+test("recent Radio recordings persist across restart, deduplicate, and remain bounded", t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"rsvp-radio-recent-"));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const store=createStore(path.join(dir,"state.json"));
+  const recent=Array.from({length:53},(_,i)=>String(i+1));
+  assert.ok(store.save({radioRecent:[...recent,"bad","4"]}));
+  const saved=createStore(store.path).load().radioRecent;
+  assert.equal(saved.length,50);
+  assert.equal(saved.at(-1),"4");
+  assert.equal(saved.includes("bad"),false);
+  assert.equal(saved.filter(k=>k==="4").length,1);
+});

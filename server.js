@@ -361,6 +361,8 @@ const trackDJ = process.env.RSVP_TRACK_DJ === "1" ? require("./intelligence/plex
   token: cfg.PLEX_TOKEN,
   profiles: path.join(__dirname, "data", "neighborhoods.json"),
   getRecords: skipTracker.snapshot,
+  recent: _persistedRuntime.radioRecent,
+  onRecentChanged: recent => { _persistedRuntime.radioRecent = recent; _persistRuntimeState(); },
   pick: _lanePickFn,
   skipThreshold: cfg.SKIP_STEER_THRESHOLD,
   skipWindowMs: cfg.STEERING_SKIP_WINDOW_MS || 10 * 60 * 1000,
@@ -370,10 +372,12 @@ function updateTrackDJ() {
   if (!trackDJ) return;
   const key = lastState.media?.ratingKey;
   const mode = _isManualActive() ? _manualMode.mode : blockModeForNow();
-  const allowed = () => _automation.enabled && _roomOwner === "radio" && !_videoMode.active &&
+  const audible = () => _roomOwner === "radio" && !_videoMode.active &&
     !_videoTransitionInFlight && !_radioReturn && lastState.appState === "AUDIO_PLAYING" &&
-    lastState.media.ratingKey === key && mode === (_isManualActive() ? _manualMode.mode : blockModeForNow());
-  trackDJ.observe({ key, mode, manual: _isManualActive(), playing: Boolean(key) && allowed(), allowed });
+    lastState.media.ratingKey === key;
+  const allowed = () => _automation.enabled && audible() &&
+    mode === (_isManualActive() ? _manualMode.mode : blockModeForNow());
+  trackDJ.observe({ key, mode, manual: _isManualActive(), playing: Boolean(key) && audible(), allowed });
 }
 
 const _steering = laneSteering.createSteering({
@@ -779,6 +783,7 @@ function _persistRuntimeState() {
     resumeFallbackIssued: _resumeFallbackIssued,
     videoResumeIndex: _persistedRuntime.videoResumeIndex,
     steeringEvidence: _steering.evidence(),
+    radioRecent: _persistedRuntime.radioRecent,
   });
 }
 
@@ -1466,16 +1471,11 @@ async function _plexampTimelineState() {
     const r = await fetchWithTimeout(url, 2000);
     if (!r.ok) return empty;
     const xml = await r.text();
-    const tl = xml.match(/<Timeline\b[^>]*\btype="music"[^>]*>/i);
+    const tl = plexQueue.parseMusicTimeline(xml);
     if (!tl) return /<MediaContainer\b/i.test(xml) ? { ...empty, playerState: "stopped" } : empty;
-    const seg = tl[0];
-    const get = (re) => { const m = re.exec(seg); return m ? m[1] : ""; };
     return {
-      playerState:  get(/\bstate="([^"]+)"/i).toLowerCase() || "unknown",
-      ratingKey:    get(/\bratingKey="(\d+)"/i),
-      queueId:      get(/\bplayQueueID="(\d+)"/i),
-      viewOffsetMs: parseInt(get(/\btime="(\d+)"/i) || "0", 10) || 0,
-      durationMs:   parseInt(get(/\bduration="(\d+)"/i) || "0", 10) || 0,
+      playerState: tl.state || "unknown", ratingKey: tl.ratingKey, queueId: tl.queueId,
+      viewOffsetMs: tl.time || 0, durationMs: tl.duration || 0,
     };
   } catch { return empty; }
 }

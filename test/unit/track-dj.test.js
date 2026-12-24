@@ -151,13 +151,16 @@ test("two skips explore an adjacent role, while one skip preserves the seed", as
   assert.equal((await chooseRadio({...options,skips:2,skippedLanes:["slow jams"]})).song.key,"3");
 });
 
-test("radio relaxes recent repeats, never immediate repeats or permanently exiled tracks", async () => {
+test("radio never relaxes recent recording protection or permanent exile", async () => {
   const seed = song("1",{neighborhoods:["soul sessions"]});
   const repeat = song("2",{neighborhoods:["soul sessions"]});
   const exiled = song("3",{neighborhoods:["soul sessions"]});
   const result = await chooseRadio({...run,current:seed,songs:[seed,repeat,exiled],history:[repeat],
     lane:"soul sessions",records:{3:{strikes:5}},date:new Date(2026,11,23,12)});
-  assert.equal(result.song.key,"2");
+  assert.equal(result,null);
+  const alternative = song("4",{neighborhoods:["lounge"]});
+  const chosen = await chooseRadio({...run,current:seed,songs:[seed,repeat,exiled,alternative],history:[],recentKeys:["2"],recentTracks:[repeat],lane:"soul sessions",records:{3:{strikes:5}},date:new Date(2026,11,23,12)});
+  assert.equal(chosen.song.key,"4");
 });
 
 test("reconciled tracks missing from the era playlists can seed Radio by exact identity", async () => {
@@ -167,4 +170,13 @@ test("reconciled tracks missing from the era playlists can seed Radio by exact i
   assert.equal(songs.get("9").bpm,85);
   assert.equal(songs.get("9").family,"rnb");
   assert.equal(profile({...live,title:"wrong"},null,data),null);
+});
+
+test("a recently played clean edition blocks the same dirty recording even if its Plex key differs", async () => {
+  const seed=song("1",{neighborhoods:["game night"],family:"rap",era:2020,bpm:80});
+  const old=song("2",{...seed,key:"2",artist:"same feat. guest",title:"Hit (Clean)"});
+  const duplicate={...old,key:"3",artist:"same",title:"Hit (Dirty)"};
+  const fresh={...seed,key:"4",artist:"different",title:"Fresh"};
+  const result=await chooseRadio({...run,current:seed,songs:[duplicate,fresh],recentKeys:["2"],recentTracks:[old],lane:"game night",history:[]});
+  assert.equal(result.song.key,"4");
 });

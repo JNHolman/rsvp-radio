@@ -8,15 +8,16 @@ const { createPlexDJ } = require("../../intelligence/plex-dj");
 
 const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
 
-async function fixture(t) {
-  const state = { puts:[], nextModes:[], refreshes:0, playing:true, current:1, queue:"7", items:[1], reads:0, switches:0 };
+async function fixture(t, djOptions = {}) {
+  const state = { puts:[], nextModes:[], refreshes:0, playing:true, current:1, queue:"7", items:[1], reads:0, switches:0, catalogTracks:[1,2], adopts:[], parameters:[] };
   const plex = http.createServer((req,res) => {
     const url = new URL(req.url,"http://localhost");
     const route = url.pathname;
     const send = body => res.end(typeof body === "string" ? body : JSON.stringify({MediaContainer:body}));
     if (route === "/player/timeline/poll") return send(
       '<MediaContainer><Timeline type="music" state="' + (state.playing ? "playing" : "paused") +
-      '" ratingKey="' + state.current + '" playQueueID="' + state.queue + '" playQueueItemID="' + (state.current+10) + '"/></MediaContainer>');
+      '" ratingKey="' + state.current + '" time="35000" duration="210000" repeat="' + (state.repeat||0) + '" shuffle="' + (state.shuffle||0) + '"' +
+      (state.noQueue ? ' containerKey="/library/metadata/'+state.current+'"' : ' playQueueID="'+state.queue+'" playQueueItemID="'+(state.current+10)+'"') + '/></MediaContainer>');
     if (route === "/status/sessions") return send(
       '<MediaContainer><Track ratingKey="1" title="Seed" grandparentTitle="Singer" duration="210000" viewOffset="10000">' +
       '<Player product="Plexamp" machineIdentifier="pi" state="playing"/></Track></MediaContainer>');
@@ -27,9 +28,33 @@ async function fixture(t) {
     }
     if (route === "/playlists/44/items") {
       state.onLoad?.();
-      return send({Metadata:[1,2].map(n => ({type:"track",ratingKey:String(n),grandparentTitle:"Singer"+n,title:"Song"+n}))});
+      return send({Metadata:state.catalogTracks.map(n => state.metadata?.[n] || ({type:"track",ratingKey:String(n),grandparentTitle:"Singer"+n,title:"Song"+n}))});
     }
-    if (route === "/playQueues/7") {
+    if (route.startsWith("/library/metadata/")) return send({Metadata:[state.metadata?.[Number(route.split("/").pop())]].filter(Boolean)});
+    if (route === "/playQueues" && req.method === "POST") {
+      state.switches++;
+      state.prepared=[Number(url.searchParams.get("key").split("/").pop())];
+      state.onCreate?.();
+      return send({playQueueID:8,playQueueSelectedItemID:state.current+10,playQueueSelectedItemOffset:0,
+        playQueueTotalCount:1,Metadata:state.prepared.map(n=>({ratingKey:n,playQueueItemID:n+10}))});
+    }
+    if (route === "/playQueues/8" && state.noQueue) {
+      if (req.method==="PUT") state.prepared.push(Number(url.searchParams.get("uri").split("/").pop()));
+      return send({playQueueID:8,playQueueSelectedItemID:state.prepared[0]+10,playQueueSelectedItemOffset:0,
+        playQueueTotalCount:state.prepared.length,Metadata:state.prepared.map(n=>({ratingKey:n,playQueueItemID:n+10}))});
+    }
+    if (route === "/player/playback/playMedia") {
+      state.switches++;
+      state.adopts.push({offset:url.searchParams.get("offset"),key:url.searchParams.get("key"),containerKey:url.searchParams.get("containerKey")});
+      state.queue="8";state.noQueue=false;state.items=state.prepared;
+      return send("<MediaContainer/>");
+    }
+    if (route === "/player/playback/setParameters") {
+      state.parameters.push({repeat:url.searchParams.get("repeat"),shuffle:url.searchParams.get("shuffle")});
+      state.repeat=0;state.shuffle=0;
+      return send("<MediaContainer/>");
+    }
+    if (route === "/playQueues/7" || route === "/playQueues/8" && state.queue==="8") {
       if (req.method === "PUT") {
         state.puts.push(url.searchParams.get("uri"));
         const next = url.searchParams.get("next");
@@ -39,7 +64,7 @@ async function fixture(t) {
         if (state.advanceOnPut) {state.current=key;state.advanceOnPut=false;}
         if (state.lostAck) return res.destroy();
       } else state.reads++;
-      return send({playQueueID:7, playQueueVersion:state.items.length,playQueueSelectedItemID:state.current+10,
+      return send({playQueueID:Number(state.queue), playQueueVersion:state.items.length,playQueueSelectedItemID:state.current+10,
         playQueueSelectedItemOffset:state.items.indexOf(state.current),playQueueTotalCount:state.items.length,playQueueSourceURI:state.source,playQueueLastAddedItemID:state.added,Metadata:state.items.map(n => ({playQueueItemID:n+10,ratingKey:n}))});
     }
     if (route === "/player/playback/refreshPlayQueue") state.refreshes++;
@@ -50,7 +75,7 @@ async function fixture(t) {
   const base = "http://127.0.0.1:" + plex.address().port;
   t.after(() => { plex.closeAllConnections(); plex.close(); });
   let now = Date.now();
-  const dj = createPlexDJ({base,player:base,target:"pi",token:"test",getRecords:() => ({}),clock:() => now});
+  const dj = createPlexDJ({base,player:base,target:"pi",token:"test",getRecords:() => ({}),clock:() => now,...djOptions});
   const run = () => {
     now += 20000;
     return dj.observe({key:String(state.current),playing:true,mode:"rap",allowed:() => true});
@@ -94,9 +119,11 @@ test("manual additions, queue replacement, pause and TV takeover cancel pending 
 test("existing tracks survive and a lost append acknowledgement cannot duplicate a track", async t => {
   const {state,run} = await fixture(t);
   state.items.push(3);
+  state.added=13;
   await run();
   assert.equal(state.puts.length,0);
   state.items = [1];
+  state.added=undefined;
   state.lostAck = true;
   await run();
   state.items = [1];
@@ -159,16 +186,18 @@ test("a rapid skip to the selected song before acknowledgement retains skip feed
   assert.equal(dj.status().skips,1);
 });
 
-test("temporary catalog refresh failure preserves a usable known-good library", async t => {
+test("temporary catalog refresh failure preserves a usable known-good library without repeating", async t => {
   const {state,dj,run,advance} = await fixture(t);
+  state.catalogTracks=[1,2,3];
   await run();
-  state.current = 2;
-  state.failCatalog = true;
+  state.current=state.items[1];
+  const remaining=[2,3].find(n=>n!==state.current);
+  state.failCatalog=true;
   advance(31*60000);
   await run();
   assert.equal(dj.status().catalog,"stale");
   assert.equal(state.puts.length,2);
-  assert.equal(state.items.at(-1),1);
+  assert.equal(state.items.at(-1),remaining);
 });
 
 test("an idle catalog automatically ingests new playlist recordings without touching curated profiles", async t => {
@@ -203,4 +232,71 @@ test("an idle catalog automatically ingests new playlist recordings without touc
   assert.deepEqual(analyzed,["song2.mp3"]);
   assert.deepEqual(JSON.parse(fs.readFileSync(profiles,"utf8")),curated);
   assert.equal(JSON.parse(fs.readFileSync(path.join(root,"neighborhoods-auto.json"),"utf8"))[0].key,"2");
+});
+
+test("single-song playback takes over an automatic source queue even without a source URI", async t => {
+  const {state,run,dj}=await fixture(t);
+  state.items=[1,3];
+  state.repeat=1;state.shuffle=1;
+  await run();
+  assert.deepEqual(state.items,[1,2,3]);
+  assert.deepEqual(state.parameters,[{repeat:"0",shuffle:"0"}]);
+  assert.equal(dj.status().state,"queued");
+  assert.equal(state.switches,0);
+});
+
+test("queue-less single-track playback adopts a verified two-track queue at the current offset once", async t => {
+  const {state,run,dj}=await fixture(t);
+  state.noQueue=true;
+  await run();
+  assert.equal(dj.status().state,"waiting_for_single_song_queue");
+  assert.equal(state.switches,0);
+  await run();
+  assert.deepEqual(state.adopts,[{offset:"35000",key:"/library/metadata/1",containerKey:"/playQueues/8?window=200&own=1"}]);
+  assert.deepEqual(state.items,[1,2]);
+  assert.equal(dj.status().state,"queued");
+  await run();
+  assert.equal(state.adopts.length,1);
+});
+
+test("a pause during queue creation must not restart playback", async t => {
+  const {state,run}=await fixture(t);
+  state.noQueue=true;
+  state.onCreate=()=>{state.playing=false;};
+  await run();await run();
+  assert.equal(state.adopts.length,0);
+});
+
+test("a fresh DJ process excludes the previously played track and its queue history survives stop", async t => {
+  let saved=[];
+  const {state,dj,run}=await fixture(t,{recent:["2"],onRecentChanged:keys=>{saved=keys;}});
+  state.catalogTracks=[1,2,3];
+  await run();
+  assert.deepEqual(state.items,[1,3]);
+  assert.deepEqual(saved,["2","1"]);
+  dj.endSession();
+  state.current=3;state.items=[3];
+  await run();
+  assert.deepEqual(saved,["2","1","3"]);
+  assert.equal(state.puts.length,1);
+  assert.equal(dj.status().state,"no_compatible_track");
+});
+
+test("a song selected from the music folders but not a playlist seeds DJ Intelligence", async t => {
+  const fs=require("node:fs"),os=require("node:os"),path=require("node:path");
+  const {createMusicIngest}=require("../../intelligence/music-ingest");
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"rsvp-seed-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const profiles=path.join(root,"neighborhoods.json");
+  fs.writeFileSync(profiles,"[]");
+  const folder=path.join(root,"70s ","R&B");fs.mkdirSync(folder,{recursive:true});
+  const file=path.join(folder,"seed.mp3");fs.writeFileSync(file,"fixture");
+  const {state,run,dj}=await fixture(t,{profiles,musicRoot:root,
+    ingestFactory:options=>createMusicIngest({...options,inspect:async()=>({probed:true,tags:{rsvp_neighborhoods:"Soul Sessions"},bpm:90})})});
+  state.current=9;state.items=[9];
+  state.metadata={9:{ratingKey:"9",type:"track",title:"Seed",grandparentTitle:"Artist",Media:[{Part:[{file}]}]}};
+  await run();
+  assert.equal(dj.status().size,3);
+  assert.equal(state.puts.length,1);
+  assert.notEqual(state.items.at(-1),9);
 });

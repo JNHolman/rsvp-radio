@@ -16,6 +16,18 @@ function source(title) {
   return { family, era: era < 100 ? era + 1900 : era };
 }
 
+const RADIO_REPEAT_WINDOW = 50;
+function normalizeRadioRecent(values) {
+  const keys = (Array.isArray(values) ? values : []).map(String).filter(key=>/^\d+$/.test(key));
+  return [...new Set(keys.reverse())].reverse().slice(-RADIO_REPEAT_WINDOW);
+}
+
+function recordingIdentity(song) {
+  const artist = normalize(song.artist).split(/\s+(?:feat\.?|ft\.?|featuring)\s+/)[0];
+  const title = normalize(song.title).replace(/\s*[([](?:clean|dirty|explicit|radio edit|album version)[)\]]$/i,"").trim();
+  return artist && title ? artist + "/" + title : "";
+}
+
 function recordingMatches(track,record) {
   const file = track.Media?.[0]?.Part?.[0]?.file || "";
   return !!(record && file.endsWith("/" + record.path) &&
@@ -216,7 +228,10 @@ function radioBridge(a,b,relaxed = false) {
 
 async function chooseRadio(options,pick) {
   const {current, lane:held, clean = 0, skippedLanes = [], date = new Date(), manual = false} = options;
-  const songs = [...options.songs];
+  const protectedTracks = [...options.history,...(options.recentTracks || []),current];
+  const protectedKeys = new Set([...protectedTracks.map(song=>song.key),...(options.recentKeys || [])].map(String));
+  const identities = new Set(protectedTracks.map(recordingIdentity).filter(Boolean));
+  const songs = [...options.songs].filter(song=>!protectedKeys.has(song.key) && !identities.has(recordingIdentity(song)));
   const lane = radioLane(current,held);
   const weights = radioProgram(date,manual ? options.mode : "");
   const destination = Object.keys(weights).sort((a,b) => weights[b]-weights[a])[0];
@@ -247,11 +262,16 @@ async function chooseRadio(options,pick) {
     const result = await resultFor(lane,inside,affinity,limits);
     if (result) return result;
   }
+  // If the current lane is exhausted, only use musically compatible adjacent
+  // roles. Artist spacing may relax, but the recent-recording exclusion never does.
+  const adjacent = RADIO_LANES[lane] || [];
+  const fallback = lane ? songs.filter(song => common(song.neighborhoods,current.neighborhoods) ||
+    common(song.neighborhoods,adjacent)) : songs;
   for (const limits of [{},{historyLimit:6,artistLimit:1},{historyLimit:0,artistLimit:0,avoidCurrentArtist:false}]) {
-    const result = await resultFor("",songs,(a,b) => radioBridge(a,b,true),limits);
+    const result = await resultFor("",fallback,(a,b) => radioBridge(a,b,!lane),limits);
     if (result) return result;
   }
   return null;
 }
 
-module.exports = { source, profile, affinity, shortlist, choose, chooseRadio, radioProgram, radioLane, recordingMatches, radioLanes:Object.keys(RADIO_LANES) };
+module.exports = { source, profile, affinity, shortlist, choose, chooseRadio, radioProgram, radioLane, recordingMatches, radioLanes:Object.keys(RADIO_LANES), normalizeRadioRecent, RADIO_REPEAT_WINDOW };

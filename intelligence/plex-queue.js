@@ -34,21 +34,30 @@ function parseCurrentQueueContext(xml, clientId = "") {
 
 // Plexamp Headless can report its active queue on its local timeline even when
 // Plex Media Server /status/sessions is empty during cached playback.
-function parseTimelineQueueContext(xml) {
+function parseMusicTimeline(xml) {
   if (!xml) return null;
   let container;
   try { container = parser.parse(xml)?.MediaContainer; } catch { return null; }
   const timelines = arr(container?.Timeline);
   const music = timelines.find((item) => attr(item, "type") === "music");
   if (!music) return null;
-  const queueId = validId(attr(music, "playQueueID"));
-  const ratingKey = validId(attr(music, "ratingKey"));
-  if (!queueId || !ratingKey) return null;
+  const containerKey = attr(music,"containerKey");
+  const queueId = validId(attr(music,"playQueueID")) ||
+    validId(/^\/playQueues\/(\d+)(?:\?|$)/i.exec(containerKey)?.[1]);
+  const ratingKey = validId(attr(music,"ratingKey")) ||
+    validId(/^\/library\/metadata\/(\d+)(?:\?|$)/.exec(attr(music,"key"))?.[1]);
+  const number = name => /^\d+$/.test(attr(music,name)) ? Number(attr(music,name)) : null;
   return {
-    queueId,
-    ratingKey,
-    itemId: validId(attr(music, "playQueueItemID")),
+    queueId, ratingKey, containerKey, itemId:validId(attr(music,"playQueueItemID")),
+    state:attr(music,"state").toLowerCase(), time:number("time"), duration:number("duration"),
+    repeat:number("repeat"), shuffle:number("shuffle"), machineIdentifier:attr(music,"machineIdentifier"),
   };
+}
+
+function parseTimelineQueueContext(xml) {
+  const music = parseMusicTimeline(xml);
+  if (!music?.queueId || !music.ratingKey) return null;
+  return {queueId:music.queueId,ratingKey:music.ratingKey,itemId:music.itemId};
 }
 
 function parseUpcomingQueue(payload, context, limit = 5) {
@@ -79,4 +88,4 @@ function parseUpcomingQueue(payload, context, limit = 5) {
     reason: "",
   };
 }
-module.exports = { parseCurrentQueueContext, parseTimelineQueueContext, parseUpcomingQueue };
+module.exports = { parseCurrentQueueContext, parseTimelineQueueContext, parseMusicTimeline, parseUpcomingQueue };

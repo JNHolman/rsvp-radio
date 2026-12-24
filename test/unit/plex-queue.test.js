@@ -42,3 +42,8 @@ test("Plexamp Headless local timeline can supply the queue during cached playbac
   assert.deepEqual(parseTimelineQueueContext(xml), { queueId: "102", ratingKey: "51", itemId: "202" });
   assert.equal(parseTimelineQueueContext('<MediaContainer><Timeline type="music" ratingKey="51"/></MediaContainer>'), null);
 });
+
+test("a single-song timeline can identify its media and queue through companion container keys", () => {
+  const xml='<MediaContainer><Timeline type="music" state="playing" key="/library/metadata/51" containerKey="/playQueues/102?window=200" time="45000" duration="180000"/></MediaContainer>';
+  assert.deepEqual(parseTimelineQueueContext(xml),{queueId:"102",ratingKey:"51",itemId:""});
+});
