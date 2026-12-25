@@ -424,3 +424,28 @@ test("TV plans four upcoming clips, exposes them to the shared overlay, and prio
     assert.equal(new Set(q.clips.slice(q.index,q.index+5).map(c=>c.ratingKey)).size,5);
   } finally { await server.stop(); srv.closeAllConnections(); await new Promise(r=>srv.close(r)); }
 });
+
+test("TV startup and Up Next avoid today's recorded videos; manual selection still works", async () => {
+  const fs=require("node:fs"), os=require("node:os"), path=require("node:path");
+  const {srv}=makeStub('<Playlist ratingKey="51" title="2000s Hits" playlistType="video"/>',8);
+  await new Promise(r=>srv.listen(0,"127.0.0.1",r));
+  const base="http://127.0.0.1:"+srv.address().port;
+  const data=path.join(fs.mkdtempSync(path.join(os.tmpdir(),"rsvp-tv-repeat-")),"video-skip-data.json");
+  fs.writeFileSync(data,JSON.stringify(Object.fromEntries(["201","202","203"].map(key=>[
+    key,{ratingKey:key,strikes:0,plays:1,history:[{type:"redemption",ts:Date.now()}]}
+  ]))));
+  const server=await startServer({PUBLIC_DIR:makePublicDir({withAssets:true}),PLEX_BASE:base,PLEXAMP_BASE:base,
+    PLEXAMP_CLIENT_IDENTIFIER:"tv-repeat-test",POLL_MS:"200",VIDEO_SKIP_DATA_PATH:data});
+  const post=(p,body={})=>fetch(server.baseUrl+p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const get=async()=> (await fetch(server.baseUrl+"/admin/video/queue")).json();
+  try {
+    assert.equal((await post("/admin/video/dj")).status,200);
+    let q;
+    for(let i=0;i<40;i++){q=await get();if(q.clips.length-q.index>=5)break;await delay(100);}
+    assert.equal(q.clips.length-q.index,5);
+    assert.ok(q.clips.slice(q.index).every(c=>!["201","202","203"].includes(c.ratingKey)));
+    assert.equal((await post("/admin/video/play/51",{ratingKey:"201",autoProgram:true})).status,200);
+    q=await get();
+    assert.equal(q.clips[q.index].ratingKey,"201","manual choice is not rejected");
+  } finally {await server.stop();await new Promise(r=>srv.close(r));}
+});

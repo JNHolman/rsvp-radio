@@ -184,6 +184,38 @@ function videoAffinity(a, b, pivot = false, relaxed = false) {
     (bpmGap === null ? 0 : 5 - 20*bpmGap) - 2*energyGap + (pivot && !same ? 4 : 0);
 }
 
+// A song can occur in multiple playlists or as different clean/dirty edits.
+function videoSongKey(clip) {
+  const file = recordingKey(clip.fileName || clip.title);
+  const separator = file.indexOf(" - ");
+  if (separator < 0) return "";
+  const artist = file.slice(0, separator).replace(/[^a-z0-9]+/g, " ").trim();
+  const title = file.slice(separator + 3)
+    .replace(/(?:\s*\((?:clean|dirty|explicit|club|request|radio edit|intro|intro clean|intro dirty)\))+\s*(?:-?\d+)?\s*$/gi, "")
+    .replace(/[^a-z0-9]+/g, " ").trim();
+  return artist && title ? artist + "|" + title : "";
+}
+
+function unplayedVideoClips(clips, records = {}, date = new Date(), catalog = clips) {
+  const start = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const end = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
+  const playedKeys = new Set();
+  const playedSongs = new Set();
+  for (const [key, entry] of Object.entries(records)) {
+    if (!(entry.history || []).some(h => h.ts >= start && h.ts < end)) continue;
+    playedKeys.add(String(key));
+    const songKey = videoSongKey(entry);
+    if (songKey) playedSongs.add(songKey);
+  }
+  for (const clip of catalog) {
+    if (playedKeys.has(String(clip.ratingKey))) {
+      const songKey = videoSongKey(clip);
+      if (songKey) playedSongs.add(songKey);
+    }
+  }
+  return clips.filter(clip => !playedKeys.has(String(clip.ratingKey)) && !playedSongs.has(videoSongKey(clip)));
+}
+
 async function chooseVideoTrack({ clips, current, history = [], profiles = new Map(), records = {},
   date = new Date(), skips = 0, skipThreshold = 2, pick, random = Math.random }) {
   const seed = videoProfile(current, profiles);
@@ -191,45 +223,53 @@ async function chooseVideoTrack({ clips, current, history = [], profiles = new M
   const program = daypartForDate(date);
   const settled = recent.length >= 3 && recent.slice(-3).every(song => song.family === seed.family);
   const programFit = song => (program.weights[song.primary] || 0) * (settled ? 0.85 : 0.5);
-  for (const relaxed of [false, true]) {
-    const fitFor = (a,b) => {
-      const fit = videoAffinity(a,b,skips >= skipThreshold,relaxed);
-      if (fit === null) return null;
-      return fit + (settled && a.primary !== b.primary && programFit(b) > programFit(a) ? 3 : 0);
-    };
-    // Overlapping Plex playlists must not give a recording duplicate lottery tickets.
-    const candidates = new Map();
-    for (const clip of clips) {
-      if (!neighborhoodForTitle(clip.playlistTitle)) continue;
-      const song = videoProfile(clip, profiles);
-      const fit = fitFor(seed,song);
-      if (fit === null) continue;
-      const score = fit + programFit(song);
-      const previous = candidates.get(song.key);
-      if (!previous || score > previous.score) candidates.set(song.key, { song, score });
-    }
-    const options = {
-      songs: [...candidates.values()].map(c => c.song), current: seed, history: recent,
-      mode: program.label, hour: date.getHours(), records, skips, skipThreshold,
-      fitFor, programFit, random,
-    };
-    // Relax repeat avoidance first. Only if no compatible video remains,
-    // tolerate a wider tempo gap within the same curated musical role.
-    for (const limits of [{}, { historyLimit: 6, artistLimit: 1 }, {
-      historyLimit: 0, artistLimit: 0, avoidCurrentArtist: false,
-    }]) {
-      if (skips >= skipThreshold) {
-        const alternatives = options.songs.filter(song => song.primary !== seed.primary);
-        const pivot = await choose({ ...options, ...limits, songs: alternatives }, pick);
-        if (pivot) return { clip: pivot.song.clip, method: pivot.method };
+  // Search all compatible unplayed candidates before considering repeats.
+  // Preserve the same compatibility, strike and skip-pivot rules on fallback.
+  const fresh = unplayedVideoClips(clips, records, date, [...clips, ...history, current]);
+  const seenSongKeys = new Set([current, ...history.slice(-4)].map(videoSongKey).filter(Boolean));
+  const freshDistinct = fresh.filter(clip => !seenSongKeys.has(videoSongKey(clip)));
+  const pools = [freshDistinct, ...(freshDistinct.length < fresh.length ? [fresh] : []), ...(fresh.length < clips.length ? [clips] : [])];
+  for (const pool of pools) {
+    for (const relaxed of [false, true]) {
+      const fitFor = (a,b) => {
+        const fit = videoAffinity(a,b,skips >= skipThreshold,relaxed);
+        if (fit === null) return null;
+        return fit + (settled && a.primary !== b.primary && programFit(b) > programFit(a) ? 3 : 0);
+      };
+      // Overlapping Plex playlists must not give a recording duplicate lottery tickets.
+      const candidates = new Map();
+      for (const clip of pool) {
+        if (!neighborhoodForTitle(clip.playlistTitle)) continue;
+        const song = videoProfile(clip, profiles);
+        const fit = fitFor(seed,song);
+        if (fit === null) continue;
+        const score = fit + programFit(song);
+        const previous = candidates.get(song.key);
+        if (!previous || score > previous.score) candidates.set(song.key, { song, score });
       }
-      const result = await choose({ ...options, ...limits }, pick);
-      if (result) return { clip: result.song.clip, method: result.method };
+      const options = {
+        songs: [...candidates.values()].map(c => c.song), current: seed, history: recent,
+        mode: program.label, hour: date.getHours(), records, skips, skipThreshold,
+        fitFor, programFit, random,
+      };
+      // Recent artist spacing may relax, but same-day filtering remains intact
+      // until compatible fresh choices have been exhausted.
+      for (const limits of [{}, { historyLimit: 6, artistLimit: 1 }, {
+        historyLimit: 0, artistLimit: 0, avoidCurrentArtist: false,
+      }]) {
+        if (skips >= skipThreshold) {
+          const alternatives = options.songs.filter(song => song.primary !== seed.primary);
+          const pivot = await choose({ ...options, ...limits, songs: alternatives }, pick);
+          if (pivot) return { clip: pivot.song.clip, method: pivot.method };
+        }
+        const result = await choose({ ...options, ...limits }, pick);
+        if (result) return { clip: result.song.clip, method: result.method };
+      }
     }
   }
   return null;
 }
 
 module.exports = { neighborhoodForTitle, daypartForDate, chooseVideoPlaylist,
-  readVideoProfiles, videoProfile, tempoGap, videoAffinity, chooseVideoTrack };
+  readVideoProfiles, videoProfile, tempoGap, videoAffinity, videoSongKey, unplayedVideoClips, chooseVideoTrack };
 

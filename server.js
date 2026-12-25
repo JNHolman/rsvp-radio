@@ -1193,7 +1193,12 @@ async function enterVideoMode(playlistKey, {
     if (!eligible.length) return { ok: false, reason: "no_eligible_videos" };
     const alternatives = eligible.filter(({clip}) => clip.ratingKey !== previous.clips[previous.index]?.ratingKey);
     const choices = alternatives.length ? alternatives : eligible;
-    selected = choices[Math.floor(Math.random() * choices.length)].index;
+    const fresh = new Set(videoProgramming.unplayedVideoClips(
+      choices.map(({clip}) => clip), records, new Date(),
+      [..._videoCatalog.values()].flat().concat(clips)).map(clip => String(clip.ratingKey)));
+    const unplayed = choices.filter(({clip}) => fresh.has(String(clip.ratingKey)));
+    const pool = unplayed.length ? unplayed : choices;
+    selected = pool[Math.floor(Math.random() * pool.length)].index;
   }
   if (selected !== null && (!Number.isInteger(selected) || selected < 0 || selected >= clips.length)) return { ok: false, reason: "invalid_clip" };
 
@@ -1428,9 +1433,13 @@ async function advanceVideoMode({ skipped = false } = {}) {
 
     // A deliberate queued selection, repeat-one, and repeat-off override
     // adaptive programming. Otherwise renew the next video at its boundary.
-    if ((_videoMode.repeat === "all" || (skipped && _videoMode.repeat === "one")) && _videoMode.autoProgram && _videoMode.adaptive &&
-        _automation.enabled && !_videoMode.clips[next]?.manual &&
-        (!_videoMode.clips[next] || _videoSkipPressure.count >= cfg.SKIP_STEER_THRESHOLD)) {
+    const nextClip = _videoMode.clips[next];
+    const autoAdvance = (_videoMode.repeat === "all" || (skipped && _videoMode.repeat === "one")) &&
+      _videoMode.autoProgram && _videoMode.adaptive && _automation.enabled && !nextClip?.manual;
+    const nextPlayedToday = autoAdvance && nextClip && !videoProgramming.unplayedVideoClips(
+      [nextClip], videoSkipTracker.snapshot(), new Date(),
+      [..._videoCatalog.values()].flat().concat(_videoMode.clips)).length;
+    if (autoAdvance && (!nextClip || nextPlayedToday || _videoSkipPressure.count >= cfg.SKIP_STEER_THRESHOLD)) {
       const instance = videoEvent.activePlaybackId(_videoMode);
       const chosen = await _chooseAutoVideo();
       if (!_videoMode.active || videoEvent.activePlaybackId(_videoMode) !== instance) return;

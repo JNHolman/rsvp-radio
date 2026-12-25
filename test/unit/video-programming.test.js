@@ -86,3 +86,39 @@ test("tempo evidence requires the exact video edit and accepts half-time notatio
   assert.equal(videoProfile({ ratingKey:"2", fileName:"A - Song (Remix).mp4", playlistTitle:"2000s Hits" },profiles).bpm,0);
   assert.equal(tempoGap(90,180),0);
 });
+
+test("same-day video decisions favor unplayed songs across playlists and edits", async () => {
+  const { chooseVideoTrack, unplayedVideoClips } = require("../../intelligence/video-programming");
+  const clip = (ratingKey, fileName, playlistTitle="2000s Hits") => ({ ratingKey, fileName, title:fileName, playlistTitle });
+  const current = clip("1", "A - Current.mp4");
+  const repeated = clip("2", "B - Pressure (Dirty).mp4");
+  const alternate = clip("3", "B - Pressure (Clean) (Request).mp4", "90s Hits");
+  const fresh = clip("4", "C - Fresh.mp4");
+  const yesterday = clip("5", "D - Yesterday.mp4");
+  const records = {
+    "2": { history:[{type:"redemption",ts:at(10).getTime()}] },
+    "5": { history:[{type:"redemption",ts:new Date(2026,11,21,23,59).getTime()}] },
+  };
+  const clips = [repeated,alternate,fresh,yesterday];
+  assert.deepEqual(unplayedVideoClips(clips,records,at(18)).map(c=>c.ratingKey),["4","5"]);
+  const profiles = new Map([current,repeated,alternate,fresh,yesterday].map(c=>[
+    c.fileName.replace(".mp4","").toLowerCase(),{bpm:100,era:2000}
+  ]));
+  const opts = { current, clips, records, profiles, date:at(18), random:()=>0 };
+  const result = await chooseVideoTrack(opts);
+  assert.ok(["4","5"].includes(result.clip.ratingKey));
+  // Fall back to an already heard record only if no compatible fresh one is left.
+  assert.ok(["2","3"].includes((await chooseVideoTrack({...opts,clips:[repeated,alternate]})).clip.ratingKey));
+  // The same persisted history resets at the local calendar-day boundary.
+  assert.equal(unplayedVideoClips([repeated,alternate],records,new Date(2026,11,23,0)).length,2);
+});
+
+test("same-day protection is not dropped by relaxing artist or tempo spacing", async () => {
+  const { chooseVideoTrack } = require("../../intelligence/video-programming");
+  const clip=(ratingKey,fileName)=>({ratingKey,fileName,title:fileName,playlistTitle:"2000s Hits"});
+  const current=clip("1","A - Current.mp4"), repeat=clip("2","B - Repeat.mp4"), fresh=clip("3","A - Fresh.mp4");
+  const profiles=new Map([["a - current",{bpm:100}],["b - repeat",{bpm:100}],["a - fresh",{bpm:130}]]);
+  const result=await chooseVideoTrack({current,clips:[repeat,fresh],profiles,date:at(18),
+    records:{"2":{history:[{ts:at(10).getTime(),type:"redemption"}]}},random:()=>0});
+  assert.equal(result.clip.ratingKey,"3");
+});
