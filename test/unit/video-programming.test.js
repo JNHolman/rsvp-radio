@@ -152,3 +152,43 @@ test("scheduled block still chooses a fresh eligible record if usual tempo trans
     records:{"3":{history:[{ts:at(12).getTime()}]}},random:()=>0});
   assert.equal(result.clip.ratingKey,"4");
 });
+
+test("scheduled rotation holds a fresh ten-video pocket then bridges naturally", async () => {
+  const {chooseVideoTrack}=require("../../intelligence/video-programming");
+  const v=(key,playlistTitle)=>({ratingKey:key,playlistTitle,fileName:key+" - Song.mp4"});
+  const lounge=Array.from({length:16},(_,i)=>v("l"+i,"Lounge"));
+  const soul=Array.from({length:16},(_,i)=>v("s"+i,"Soul Sessions"));
+  const clips=[...lounge,...soul];
+  const profiles=new Map(clips.map(c=>[c.fileName.replace(".mp4",""),{bpm:90,era:2000}]));
+  const sequence=[lounge[0]];
+  for(let i=0;i<19;i++) {
+    const result=await chooseVideoTrack({clips:clips.filter(c=>!sequence.includes(c)),current:sequence.at(-1),
+      history:sequence.slice(0,-1),profiles, date:at(6),respectProgram:true,random:()=>0});
+    sequence.push(result.clip);
+  }
+  assert.deepEqual(sequence.map(c=>c.playlistTitle),[...Array(10).fill("Lounge"),...Array(10).fill("Soul Sessions")]);
+});
+
+test("set length yields to fresh choices, deliberate skips, and the scheduled clock", async () => {
+  const {chooseVideoTrack}=require("../../intelligence/video-programming");
+  const v=(key,playlistTitle)=>({ratingKey:key,playlistTitle,fileName:key+" - Song.mp4"});
+  const current=v("a","Lounge"), same=v("b","Lounge"), other=v("c","Soul Sessions"), party=v("d","Game Night");
+  const clips=[same,other,party];
+  const profiles=new Map([current,...clips].map(c=>[c.fileName.replace(".mp4",""),{bpm:90,era:2000}]));
+  const opts={current,clips,profiles,date:at(6),respectProgram:true,random:()=>0};
+  assert.equal((await chooseVideoTrack(opts)).clip.ratingKey,"b");
+  assert.equal((await chooseVideoTrack({...opts,records:{b:{history:[{ts:at(5).getTime()}]}}})).clip.ratingKey,"c");
+  assert.equal((await chooseVideoTrack({...opts,skips:2})).clip.ratingKey,"c");
+  assert.equal((await chooseVideoTrack({...opts,date:at(18)})).clip.ratingKey,"d");
+});
+
+test("a pocket can continue to fifteen for a better bridge, then favors a relaxed compatible transition", async () => {
+  const {chooseVideoTrack}=require("../../intelligence/video-programming");
+  const v=(key,playlistTitle)=>({ratingKey:key,playlistTitle,fileName:key+" - Song.mp4"});
+  const current=v("a","Lounge"), same=v("b","Lounge"), other=v("c","Soul Sessions");
+  const history=Array.from({length:14},(_,i)=>v("h"+i,"Lounge"));
+  const profiles=new Map([["a - song",{bpm:100}],["b - song",{bpm:100}],["c - song",{bpm:130}]]);
+  const opts={current,clips:[same,other],profiles,date:at(6),respectProgram:true,random:()=>0};
+  assert.equal((await chooseVideoTrack({...opts,history:history.slice(0,9)})).clip.ratingKey,"b");
+  assert.equal((await chooseVideoTrack({...opts,history})).clip.ratingKey,"c");
+});

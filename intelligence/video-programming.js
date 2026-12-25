@@ -129,6 +129,8 @@ function readVideoProfiles(filename) {
 }
 
 const ROLE_ENERGY = { slow: 1, smooth: 2, day: 3, nostalgia: 3, party: 4 };
+const VIDEO_SET_MIN = 10;
+const VIDEO_SET_TARGET_MAX = 15;
 
 function videoProfile(clip, profiles) {
   const identity = recordingKey(clip.fileName || clip.title);
@@ -228,7 +230,24 @@ async function chooseVideoTrack({ clips, current, history = [], profiles = new M
   const allowed = preferred.some(c => String(c.ratingKey) !== seed.key && (records[c.ratingKey]?.strikes || 0) < 5)
     ? preferred : clips;
   const strictProgram = allowed === preferred;
-  const samePocket = recent.length >= 2 && recent.slice(-2).every(song => song.primary === seed.primary);
+  // The current pocket includes played and already-planned clips, so Up Next
+  // cannot switch prematurely just because one song has not finished yet.
+  let pocketLength = 1;
+  for (let i = recent.length - 1; i >= 0 && recent[i].primary === seed.primary; i--) pocketLength++;
+  const scheduledPocket = strictProgram && inProgram(current) && !!seed.primary;
+  const skipPivot = skips >= skipThreshold;
+  const holdPocket = scheduledPocket && pocketLength < VIDEO_SET_MIN && !skipPivot;
+  const rotatePocket = scheduledPocket && pocketLength >= VIDEO_SET_MIN;
+  const shouldPivot = skipPivot || rotatePocket;
+  // Prefer a coherent run of 10–15 videos. A fresh compatible recording in
+  // another pocket beats repeating one just to satisfy the set length. After
+  // 15, try a relaxed bridge before continuing; never force an incompatible one.
+  const normal = [[false, "all"], [true, "all"]];
+  const attempts = holdPocket ? [[false, "same"], [true, "same"], ...normal] :
+    shouldPivot && (skipPivot || pocketLength >= VIDEO_SET_TARGET_MAX)
+      ? [[false, "other"], [true, "other"], ...normal]
+      : shouldPivot ? [[false, "other"], [false, "all"], [true, "other"], [true, "all"]] : normal;
+  if (strictProgram) attempts.push(["boundary", "all"]);
   // Search all compatible unplayed candidates before considering repeats.
   // Preserve the same compatibility, strike and skip-pivot rules on fallback.
   const fresh = unplayedVideoClips(allowed, records, date, [...clips, ...history, current]);
@@ -236,9 +255,9 @@ async function chooseVideoTrack({ clips, current, history = [], profiles = new M
   const freshDistinct = fresh.filter(clip => !seenSongKeys.has(videoSongKey(clip)));
   const pools = [freshDistinct, ...(freshDistinct.length < fresh.length ? [fresh] : []), ...(fresh.length < allowed.length ? [allowed] : [])];
   for (const pool of pools) {
-    for (const relaxed of [false, true, ...(strictProgram ? ["boundary"] : [])]) {
+    for (const [relaxed, pocket] of attempts) {
       const fitFor = (a,b) => {
-        const fit = videoAffinity(a,b,skips >= skipThreshold || (strictProgram && samePocket),!!relaxed);
+        const fit = videoAffinity(a,b,shouldPivot,!!relaxed);
         // If no tempo-compatible record can land in the scheduled block,
         // prefer the closest eligible program record instead of hours of drift.
         if (fit === null && relaxed !== "boundary") return null;
@@ -250,6 +269,8 @@ async function chooseVideoTrack({ clips, current, history = [], profiles = new M
       for (const clip of pool) {
         if (!neighborhoodForTitle(clip.playlistTitle)) continue;
         const song = videoProfile(clip, profiles);
+        if ((pocket === "same" && song.primary !== seed.primary) ||
+            (pocket === "other" && song.primary === seed.primary)) continue;
         const fit = fitFor(seed,song);
         if (fit === null) continue;
         const score = fit + programFit(song);
@@ -266,11 +287,6 @@ async function chooseVideoTrack({ clips, current, history = [], profiles = new M
       for (const limits of [{}, { historyLimit: 6, artistLimit: 1 }, {
         historyLimit: 0, artistLimit: 0, avoidCurrentArtist: false,
       }]) {
-        if (skips >= skipThreshold || (strictProgram && samePocket)) {
-          const alternatives = options.songs.filter(song => song.primary !== seed.primary);
-          const pivot = await choose({ ...options, ...limits, songs: alternatives }, pick);
-          if (pivot) return { clip: pivot.song.clip, method: pivot.method };
-        }
         const result = await choose({ ...options, ...limits }, pick);
         if (result) return { clip: result.song.clip, method: result.method };
       }
