@@ -64,6 +64,7 @@ function normalize(raw) {
         shuffle: !!src.videoMode.shuffle,
         adaptive: src.videoMode.adaptive !== false,
         autoProgram: !!src.videoMode.autoProgram,
+        manualTitle: String(src.videoMode.manualTitle || "").slice(0, 200),
         manualUntil: Number.isFinite(Number(src.videoMode.manualUntil))
           ? Math.max(0, Number(src.videoMode.manualUntil))
           : 0,

@@ -48,35 +48,31 @@ function neighborhoodForTitle(title) {
 // Ordered by local time. Weights favor the core program while preserving
 // compatible alternatives; they never cause an interruption mid-queue.
 const DAYPARTS = [
-  { start: 0, label: "Late Night", weights: {
-    "90s Slow Jams": 6, "2000s Slow Jams": 6, "2010–2026 Slow Jams": 5,
-    "Ultimate Slow Jams": 5, "Bedroom / Sensual": 4, "Grown & Smooth": 2,
-    "Lounge": 2, "Soul Sessions": 2,
+  { start: 0, label: "Ultimate Slow Jams", weights: {
+    "Ultimate Slow Jams": 6, "90s Slow Jams": 5, "2000s Slow Jams": 5, "2010–2026 Slow Jams": 5, "Bedroom / Sensual": 3,
   } },
-  { start: 5, label: "Morning Lounge", weights: {
-    "Lounge": 6, "Grown & Smooth": 5, "Soul Sessions": 5, "R&B Day Party": 2,
+  { start: 2, label: "Bedroom / Sensual", weights: {
+    "Bedroom / Sensual": 6, "Ultimate Slow Jams": 4, "90s Slow Jams": 3, "2000s Slow Jams": 3, "2010–2026 Slow Jams": 3,
   } },
-  { start: 10, label: "Brunch & Cookout", weights: {
-    "R&B Day Party": 6, "Cookout Hits": 6, "90s Hits": 4, "2000s Hits": 4,
-    "Soul Sessions": 3, "Funk / Disco": 3, "Southern Soul / Trail Ride": 2,
-    "Lounge": 2, "Grown & Smooth": 2,
-  } },
-  { start: 14, label: "Afternoon Hits", weights: {
-    "90s Hits": 6, "2000s Hits": 6, "Throwback Hits": 5, "Cookout Hits": 5,
-    "R&B Party / Uptempo": 4, "R&B Day Party": 3, "Blend / Rap-R&B": 3,
-    "Funk / Disco": 2, "Southern Soul / Trail Ride": 2, "Golden Age Hip-Hop": 3,
-  } },
-  { start: 18, label: "Game Night & Party", weights: {
-    "Game Night": 6, "Party / Club Rap": 5, "R&B Party / Uptempo": 4,
-    "Twerk": 3, "Street Rap": 3, "Blend / Rap-R&B": 3,
-    "Throwback Hits": 2, "2000s Hits": 2, "90s Hits": 2,
-  } },
-  { start: 23, label: "Late Night", weights: null },
+  { start: 4, label: "Lounge", weights: { "Lounge": 6, "Soul Sessions": 4, "Grown & Smooth": 3 } },
+  { start: 6, label: "Soul Sessions", weights: { "Soul Sessions": 6, "Lounge": 4, "Grown & Smooth": 4 } },
+  { start: 8, label: "Grown & Smooth", weights: { "Grown & Smooth": 6, "Soul Sessions": 4, "Lounge": 3 } },
+  { start: 10, label: "R&B Day Party", weights: { "R&B Day Party": 6, "Cookout Hits": 4, "R&B Party / Uptempo": 3, "Soul Sessions": 2 } },
+  { start: 12, label: "Cookout", weights: { "Cookout Hits": 6, "R&B Day Party": 4, "Funk / Disco": 4, "Southern Soul / Trail Ride": 3, "Grown & Smooth": 2 } },
+  { start: 14, label: "Throwbacks", weights: { "Throwback Hits": 6, "90s Hits": 5, "2000s Hits": 5, "Golden Age Hip-Hop": 3, "Cookout Hits": 2 } },
+  { start: 16, label: "Club / Party Rap", weights: { "Party / Club Rap": 6, "Game Night": 5, "Twerk": 4, "Street Rap": 3, "Blend / Rap-R&B": 2 } },
+  { start: 18, label: "Game Night", weights: { "Game Night": 6, "Party / Club Rap": 5, "Blend / Rap-R&B": 4, "R&B Party / Uptempo": 3, "Twerk": 2 } },
+  { start: 20, label: "R&B Party / Uptempo", weights: { "R&B Party / Uptempo": 6, "R&B Day Party": 4, "Blend / Rap-R&B": 4 } },
+  { start: 22, label: "Late Evening Jams", weights: { "Blend / Rap-R&B": 6, "R&B Day Party": 4, "Soul Sessions": 4, "Ultimate Slow Jams": 3, "Bedroom / Sensual": 2, "2010–2026 Slow Jams": 3, "2000s Slow Jams": 3, "90s Slow Jams": 3 } },
 ];
-DAYPARTS[DAYPARTS.length - 1].weights = DAYPARTS[0].weights;
 
 function daypartForDate(date = new Date()) {
   return DAYPARTS.findLast(p => date.getHours() >= p.start) || DAYPARTS[0];
+}
+
+function videoProgramKey(state, date = new Date()) {
+  if (state.manualUntil > date.getTime() && state.manualTitle) return "manual:" + state.manualUntil + ":" + state.manualTitle;
+  return "clock:" + daypartForDate(date).start;
 }
 
 function chooseVideoPlaylist(playlists, { date = new Date(), currentKey = "", currentTitle = "", random = Math.random } = {}) {
@@ -217,24 +213,37 @@ function unplayedVideoClips(clips, records = {}, date = new Date(), catalog = cl
 }
 
 async function chooseVideoTrack({ clips, current, history = [], profiles = new Map(), records = {},
-  date = new Date(), skips = 0, skipThreshold = 2, pick, random = Math.random }) {
+  date = new Date(), skips = 0, skipThreshold = 2, pick, random = Math.random, respectProgram = false, manualTitle = "" }) {
   const seed = videoProfile(current, profiles);
   const recent = history.map(clip => videoProfile(clip, profiles));
   const program = daypartForDate(date);
   const settled = recent.length >= 3 && recent.slice(-3).every(song => song.family === seed.family);
-  const programFit = song => (program.weights[song.primary] || 0) * (settled ? 0.85 : 0.5);
+  const override = neighborhoodForTitle(manualTitle);
+  const programFit = song => override ? (song.primary === override.name ? 5 : song.family === override.family ? 2 : 0) :
+    (program.weights[song.primary] || 0) * (settled ? 0.85 : 0.5);
+  const inProgram = clip => !!program.weights[neighborhoodForTitle(clip.playlistTitle)?.name];
+  // Program selection is a gate, not a score. Explicit manual sessions retain
+  // the seeded musical flow. If a block has no usable catalog, continue safely.
+  const preferred = respectProgram && !override ? clips.filter(inProgram) : [];
+  const allowed = preferred.some(c => String(c.ratingKey) !== seed.key && (records[c.ratingKey]?.strikes || 0) < 5)
+    ? preferred : clips;
+  const strictProgram = allowed === preferred;
+  const samePocket = recent.length >= 2 && recent.slice(-2).every(song => song.primary === seed.primary);
   // Search all compatible unplayed candidates before considering repeats.
   // Preserve the same compatibility, strike and skip-pivot rules on fallback.
-  const fresh = unplayedVideoClips(clips, records, date, [...clips, ...history, current]);
+  const fresh = unplayedVideoClips(allowed, records, date, [...clips, ...history, current]);
   const seenSongKeys = new Set([current, ...history.slice(-4)].map(videoSongKey).filter(Boolean));
   const freshDistinct = fresh.filter(clip => !seenSongKeys.has(videoSongKey(clip)));
-  const pools = [freshDistinct, ...(freshDistinct.length < fresh.length ? [fresh] : []), ...(fresh.length < clips.length ? [clips] : [])];
+  const pools = [freshDistinct, ...(freshDistinct.length < fresh.length ? [fresh] : []), ...(fresh.length < allowed.length ? [allowed] : [])];
   for (const pool of pools) {
-    for (const relaxed of [false, true]) {
+    for (const relaxed of [false, true, ...(strictProgram ? ["boundary"] : [])]) {
       const fitFor = (a,b) => {
-        const fit = videoAffinity(a,b,skips >= skipThreshold,relaxed);
-        if (fit === null) return null;
-        return fit + (settled && a.primary !== b.primary && programFit(b) > programFit(a) ? 3 : 0);
+        const fit = videoAffinity(a,b,skips >= skipThreshold || (strictProgram && samePocket),!!relaxed);
+        // If no tempo-compatible record can land in the scheduled block,
+        // prefer the closest eligible program record instead of hours of drift.
+        if (fit === null && relaxed !== "boundary") return null;
+        const bridge = fit === null ? -3 - 2 * Math.abs(a.energy-b.energy) - 10*(tempoGap(a.bpm,b.bpm) || 0) : fit;
+        return bridge + (settled && a.primary !== b.primary && programFit(b) > programFit(a) ? 3 : 0);
       };
       // Overlapping Plex playlists must not give a recording duplicate lottery tickets.
       const candidates = new Map();
@@ -257,7 +266,7 @@ async function chooseVideoTrack({ clips, current, history = [], profiles = new M
       for (const limits of [{}, { historyLimit: 6, artistLimit: 1 }, {
         historyLimit: 0, artistLimit: 0, avoidCurrentArtist: false,
       }]) {
-        if (skips >= skipThreshold) {
+        if (skips >= skipThreshold || (strictProgram && samePocket)) {
           const alternatives = options.songs.filter(song => song.primary !== seed.primary);
           const pivot = await choose({ ...options, ...limits, songs: alternatives }, pick);
           if (pivot) return { clip: pivot.song.clip, method: pivot.method };
@@ -270,6 +279,6 @@ async function chooseVideoTrack({ clips, current, history = [], profiles = new M
   return null;
 }
 
-module.exports = { neighborhoodForTitle, daypartForDate, chooseVideoPlaylist,
+module.exports = { neighborhoodForTitle, daypartForDate, videoProgramKey, chooseVideoPlaylist,
   readVideoProfiles, videoProfile, tempoGap, videoAffinity, videoSongKey, unplayedVideoClips, chooseVideoTrack };
 

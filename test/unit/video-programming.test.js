@@ -23,12 +23,18 @@ test("exact curated names distinguish nostalgia, current programming and slow ja
 
 test("TV uses its own local dayparts and selects the agreed video neighborhoods", () => {
   for (const [hour, label, allowed] of [
-    [5, "Morning Lounge", ["Lounge"]],
-    [10, "Brunch & Cookout", ["Lounge", "Cookout Hits", "90s Essentials", "2000s Hits"]],
-    [14, "Afternoon Hits", ["Cookout Hits", "90s Essentials", "2000s Hits"]],
-    [18, "Game Night & Party", ["90s Essentials", "2000s Hits", "Game Night", "Party / Club Rap"]],
-    [23, "Late Night", ["90s Slow Jams", "2000s Slow Jams", "Lounge"]],
-    [4, "Late Night", ["90s Slow Jams", "2000s Slow Jams", "Lounge"]],
+    [0, "Ultimate Slow Jams", ["90s Slow Jams", "2000s Slow Jams"]],
+    [2, "Bedroom / Sensual", ["90s Slow Jams", "2000s Slow Jams"]],
+    [4, "Lounge", ["Lounge"]],
+    [6, "Soul Sessions", ["Lounge"]],
+    [8, "Grown & Smooth", ["Lounge"]],
+    [10, "R&B Day Party", ["Cookout Hits"]],
+    [12, "Cookout", ["Cookout Hits"]],
+    [14, "Throwbacks", ["Cookout Hits", "90s Essentials", "2000s Hits"]],
+    [16, "Club / Party Rap", ["Game Night", "Party / Club Rap"]],
+    [18, "Game Night", ["Game Night", "Party / Club Rap"]],
+    [20, "R&B Party / Uptempo", titles.filter(p=>neighborhoodForTitle(p.title)).map(p=>p.title)],
+    [22, "Late Evening Jams", ["90s Slow Jams", "2000s Slow Jams"]],
   ]) {
     assert.equal(daypartForDate(at(hour)).label, label);
     for (const draw of [0, 0.25, 0.5, 0.75, 0.999]) {
@@ -121,4 +127,28 @@ test("same-day protection is not dropped by relaxing artist or tempo spacing", a
   const result=await chooseVideoTrack({current,clips:[repeat,fresh],profiles,date:at(18),
     records:{"2":{history:[{ts:at(10).getTime(),type:"redemption"}]}},random:()=>0});
   assert.equal(result.clip.ratingKey,"3");
+});
+
+test("22:00 programmed mood gates next selection even when the current 90s pocket scores higher", async () => {
+  const { chooseVideoTrack, videoProgramKey } = require("../../intelligence/video-programming");
+  const v=(ratingKey,playlistTitle)=>({ratingKey,playlistTitle,fileName:"A"+ratingKey+" - Song.mp4"});
+  const current=v("1","90s Hits"), more90s=v("2","90s Hits"), evening=v("3","Blend / Rap-R&B"), slow=v("4","2000s Slow Jams");
+  const profiles=new Map([[ "a1 - song",{bpm:100} ],["a2 - song",{bpm:100}],["a3 - song",{bpm:115}],["a4 - song",{bpm:60}]]);
+  const opts={current,clips:[more90s,evening,slow],profiles,date:at(22),respectProgram:true,random:()=>0};
+  assert.equal((await chooseVideoTrack(opts)).clip.ratingKey,"3");
+  assert.equal((await chooseVideoTrack({...opts,manualTitle:"90s Hits"})).clip.ratingKey,"2");
+  const manual={manualUntil:at(23).getTime(),manualTitle:"90s Hits"};
+  assert.equal(videoProgramKey(manual,at(20)),videoProgramKey(manual,at(22)));
+  assert.notEqual(videoProgramKey(manual,at(22)),videoProgramKey(manual,at(23)));
+  assert.notEqual(videoProgramKey({},at(21)),videoProgramKey({},at(22)));
+});
+
+test("scheduled block still chooses a fresh eligible record if usual tempo transition is unavailable", async () => {
+  const {chooseVideoTrack}=require("../../intelligence/video-programming");
+  const v=(ratingKey,playlistTitle)=>({ratingKey,playlistTitle,fileName:"A"+ratingKey+" - Song.mp4"});
+  const current=v("1","90s Hits"), nostalgia=v("2","90s Hits"), stale=v("3","Blend / Rap-R&B"), fresh=v("4","2000s Slow Jams");
+  const result=await chooseVideoTrack({current,clips:[nostalgia,stale,fresh],date:at(22),respectProgram:true,
+    profiles:new Map([["a1 - song",{bpm:100}],["a2 - song",{bpm:100}],["a3 - song",{bpm:100}],["a4 - song",{bpm:70}]]),
+    records:{"3":{history:[{ts:at(12).getTime()}]}},random:()=>0});
+  assert.equal(result.clip.ratingKey,"4");
 });

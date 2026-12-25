@@ -9,7 +9,7 @@ const http   = require("node:http");
 const { startServer, makePublicDir } = require("../helpers/server-test-helper");
 function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
-function makeStub(extraPlaylists = "", videoCount = 2) {
+function makeStub(extraPlaylists = "", videoCount = 2, uniqueByPlaylist = false) {
   const state = { plexampPlaying: false };
   const srv = http.createServer((req, res) => {
     const u = req.url || "";
@@ -24,8 +24,11 @@ function makeStub(extraPlaylists = "", videoCount = 2) {
     }
     if (u.startsWith("/playlists/") && u.includes("/items")) {
       res.writeHead(200, { "Content-Type": "application/xml" });
-      if (videoCount > 2) return res.end('<MediaContainer size="'+videoCount+'">'+Array.from({length:videoCount},(_,i)=>
-        '<Video ratingKey="'+(201+i)+'" title="Clip '+(201+i)+'"><Media><Part file="/tmp/Artist '+i+' - Track '+i+'.mp4"/></Media></Video>').join("")+'</MediaContainer>');
+      if (videoCount > 2) {
+        const offset = uniqueByPlaylist ? Number(u.split("/")[2])*100 : 200;
+        return res.end('<MediaContainer size="'+videoCount+'">'+Array.from({length:videoCount},(_,i)=>
+        '<Video ratingKey="'+(offset+1+i)+'" title="Clip '+(offset+1+i)+'"><Media><Part file="/tmp/Artist '+(offset+i)+' - Track '+i+'.mp4"/></Media></Video>').join("")+'</MediaContainer>');
+      }
       return res.end(
         '<MediaContainer size="2">' +
         '<Video ratingKey="201" title="Clip One"><Media><Part file="/tmp/a.mp4"/></Media></Video>' +
@@ -361,6 +364,7 @@ test("curated video titles have stable programming families and stale Radio IDs 
     assert.equal(started.adaptive, true);
     assert.ok(started.clips.length >= 1 && started.clips.length <= 2);
     assert.equal(started.playlistKey, "51");
+    assert.ok(started.manualUntil > Date.now()+3.9*60*60*1000, "explicit neighborhood protects four hours");
     const seeded = await fetch(server.baseUrl + "/admin/video/play/51", {
       method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ ratingKey:"202" }),
     });
@@ -448,4 +452,34 @@ test("TV startup and Up Next avoid today's recorded videos; manual selection sti
     q=await get();
     assert.equal(q.clips[q.index].ratingKey,"201","manual choice is not rejected");
   } finally {await server.stop();await new Promise(r=>srv.close(r));}
+});
+
+test("clock resync removes stale automatic lookahead without interrupting current or manual next", async () => {
+  const {daypartForDate}=require("../../intelligence/video-programming");
+  const fs=require("node:fs"), os=require("node:os"), path=require("node:path");
+  const block=daypartForDate();
+  const core=Object.keys(block.weights)[0], off=block.weights["90s Hits"]?"Street Rap":"90s Hits";
+  const {srv}=makeStub('<Playlist ratingKey="51" title="'+off+'" playlistType="video"/><Playlist ratingKey="52" title="'+core.replace(/&/g,"&amp;")+'" playlistType="video"/>',9,true);
+  await new Promise(r=>srv.listen(0,"127.0.0.1",r));
+  const base="http://127.0.0.1:"+srv.address().port;
+  const runtime=path.join(fs.mkdtempSync(path.join(os.tmpdir(),"rsvp-tv-clock-")),"runtime.json");
+  const clip=(ratingKey,manual=false)=>({ratingKey:String(ratingKey),title:"Old "+ratingKey,playlistKey:"51",playlistTitle:off,manual});
+  fs.writeFileSync(runtime,JSON.stringify({roomOwner:"tv",videoMode:{active:true,playlistKey:"51",playlistTitle:off,index:0,
+    clips:[clip(5101),clip(5102),clip(5103,true),clip(5104),clip(5105)],mode:"lounge",startedAt:Date.now(),autoProgram:true,adaptive:true,repeat:"all"}}));
+  const server=await startServer({PUBLIC_DIR:makePublicDir({withAssets:true}),PLEX_BASE:base,PLEXAMP_BASE:base,
+    PLEXAMP_CLIENT_IDENTIFIER:"tv-clock-test",POLL_MS:"200",RUNTIME_STATE_PATH:runtime});
+  const get=async()=> (await fetch(server.baseUrl+"/admin/video/queue")).json();
+  try {
+    let q;
+    for(let i=0;i<50;i++){q=await get();if(q.clips.length-q.index===5 && q.clips[q.index+1].manual)break;await delay(100);}
+    assert.equal(q.clips[q.index].ratingKey,"5101","current video remains");
+    assert.equal(q.clips[q.index+1].ratingKey,"5103","manual next preserved");
+    assert.ok(q.clips.slice(q.index+2).length===3 && q.clips.slice(q.index+2).every(c=>c.playlistKey==="52"),"stale automatic picks replaced with new block");
+    await fetch(server.baseUrl+"/admin/video/next",{method:"POST"});
+    q=await get();
+    assert.equal(q.clips[q.index].ratingKey,"5103");
+    await fetch(server.baseUrl+"/admin/video/next",{method:"POST"});
+    q=await get();
+    assert.equal(q.clips[q.index].playlistKey,"52");
+  } finally {await server.stop();srv.closeAllConnections();await new Promise(r=>srv.close(r));}
 });

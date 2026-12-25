@@ -815,7 +815,7 @@ let _videoTransitionInFlight = false;
 
 let _videoMode = _savedVideoMode ? {
   ..._savedVideoMode,
-  manualUntil: 0,
+  manualUntil: _savedVideoMode.manualUntil > Date.now() ? _savedVideoMode.manualUntil : 0,
   startedAt: videoEvent.nextVideoStart(_savedVideoMode.startedAt),
   index: Math.min(_savedVideoMode.index || 0, Math.max(0, _savedVideoMode.clips.length - 1)),
 } : {
@@ -832,6 +832,7 @@ let _videoMode = _savedVideoMode ? {
 };
 if (_videoMode.active) _wasVideoMode = true;
 let _videoQueueRevision = videoEvent.nextVideoStart();
+let _videoPlannedProgram = "";
 const VIDEO_UP_NEXT = 4;
 let _videoPlanInFlight = false, _videoPlanBackoff = { revision: 0, until: 0 };
 const _videoPlanOmit = new Set();
@@ -1172,7 +1173,7 @@ async function _completeRadioReturn() {
 }
 
 async function enterVideoMode(playlistKey, {
-  ratingKey = "", resumeQueue = false, selectedIndex = null, autoProgram = false, adaptiveDefaults = false,
+  ratingKey = "", resumeQueue = false, selectedIndex = null, autoProgram = false, adaptiveDefaults = false, manualSelection = false,
 } = {}) {
   if (_resumeInFlight || _radioReturn || _videoTransitionInFlight || _videoAdvanceInFlight) return { ok: false, reason: "handoff_in_progress" };
   _videoTransitionInFlight = true;
@@ -1250,11 +1251,12 @@ async function enterVideoMode(playlistKey, {
     autoProgram && (adaptiveDefaults || previous.adaptive !== false) && !!videoProgramming.neighborhoodForTitle(title);
   const prepared = resumeQueue ? clips : _rememberVideoPlaylist(playlist, clips);
   const playbackQueue = useAuto && !resumeQueue ? [prepared[startIndex]] : prepared;
-  const manualUntil = 0;
+  const manualUntil = resumeQueue ? previous.manualUntil : useAuto && manualSelection ? Date.now() + 4*60*60*1000 : 0;
+  const manualTitle = manualUntil ? (resumeQueue ? previous.manualTitle : title) : "";
   _videoMode = {
     active: true, playlistKey: prepared[startIndex]?.playlistKey || String(playlistKey), playlistTitle: prepared[startIndex]?.playlistTitle || title, clips: playbackQueue,
     index: useAuto && !resumeQueue ? 0 : startIndex, mode: _videoPlaylistMode(prepared[startIndex]?.playlistTitle) || playlistMode, startedAt: videoEvent.nextVideoStart(previous.startedAt),
-    paused: false, manualUntil, positionMs,
+    paused: false, manualUntil, manualTitle, positionMs,
     durationMs: resumeQueue && selected === null ? previous.durationMs || 0 : 0,
     repeat: adaptiveDefaults ? "all" : previous.repeat || "all",
     shuffle: adaptiveDefaults ? false : !!previous.shuffle,
@@ -1262,6 +1264,7 @@ async function enterVideoMode(playlistKey, {
     autoProgram: useAuto,
   };
   _videoSkipPressure = { count: 0, lastAt: 0 };
+  _videoPlannedProgram = resumeQueue ? "" : videoProgramming.videoProgramKey(_videoMode);
   if (!resumeQueue) _videoPlanOmit.clear();
   _videoProgressAt = 0;
   _videoSeek = null;
@@ -1340,6 +1343,26 @@ function _discardVideoAutoFuture() {
   clips.splice(start, clips.length - start, ...clips.slice(start).filter(c => c.manual));
 }
 
+// Clock changes invalidate automatic lookahead, never the playing clip or
+// deliberately queued requests. Checking both planner and advance closes the
+// race where an old queue was filled before the boundary.
+function _syncVideoProgram(date = new Date()) {
+  if (!_videoMode.autoProgram || !_videoMode.adaptive || !_automation.enabled || _videoMode.repeat !== "all" || _videoMode.shuffle) return;
+  const key = videoProgramming.videoProgramKey(_videoMode,date);
+  if (_videoPlannedProgram === key) return;
+  _videoPlannedProgram = key;
+  if (_videoMode.manualUntil <= date.getTime()) {
+    _videoMode.manualUntil = 0;
+    _videoMode.manualTitle = "";
+  }
+  _discardVideoAutoFuture();
+  _videoQueueRevision++;
+  _persistRuntimeState();
+}
+function _videoProgramOptions(date = new Date()) {
+  return { date, respectProgram: true, manualTitle: _videoMode.manualUntil > date.getTime() ? _videoMode.manualTitle : "" };
+}
+
 // Predict the next four clips locally using the same compatibility scorer.
 // Existing manual entries own their positions. Commit only against the same
 // playback/revision, so a remote edit or a handoff cannot be overwritten.
@@ -1349,13 +1372,16 @@ async function _fillVideoQueue() {
       _videoAdvanceInFlight || _radioReturn || !state.active || _roomOwner !== "tv" ||
       !state.autoProgram || !state.adaptive || !_automation.enabled || state.repeat !== "all" ||
       state.shuffle || !state.clips.length) return;
+  _syncVideoProgram();
+  const programOptions = _videoProgramOptions();
+  const programKey = videoProgramming.videoProgramKey(state,programOptions.date);
   const needed = VIDEO_UP_NEXT - (state.clips.length - state.index - 1);
   if (needed <= 0) return;
   const revision = _videoQueueRevision;
   if (_videoPlanBackoff.revision === revision && Date.now() < _videoPlanBackoff.until) return;
   _videoPlanInFlight = true;
   const valid = () => state === _videoMode && state.active && _roomOwner === "tv" &&
-    revision === _videoQueueRevision && !_videoAdvanceInFlight && !_videoTransitionInFlight && !_radioReturn;
+    revision === _videoQueueRevision && programKey === videoProgramming.videoProgramKey(state) && !_videoAdvanceInFlight && !_videoTransitionInFlight && !_radioReturn;
   try {
     const catalog = [..._videoCatalog.values()].flat();
     if (!catalog.length) return;
@@ -1368,7 +1394,7 @@ async function _fillVideoQueue() {
       const result = await videoProgramming.chooseVideoTrack({
         clips: catalog.filter(c => !exclude.has(String(c.ratingKey))),
         current: anchor, history: sequence.slice(0,-1),
-        profiles: _videoProfiles, records, skips: 0,
+        profiles: _videoProfiles, records, skips: 0, ...programOptions,
         skipThreshold: cfg.SKIP_STEER_THRESHOLD,
       });
       if (!result?.clip) break;
@@ -1394,12 +1420,14 @@ async function _chooseAutoVideo() {
   const instance = videoEvent.activePlaybackId(_videoMode);
   const current = _videoMode.clips[_videoMode.index];
   if (!current) return null;
+  if (!_videoCatalog.size && _videoCatalogLoading) await _videoCatalogLoading;
+  if (!_videoMode.active || videoEvent.activePlaybackId(_videoMode) !== instance) return null;
   const manualKeys = new Set(_videoMode.clips.slice(_videoMode.index+1).filter(c=>c.manual).map(c=>String(c.ratingKey)));
   const result = await videoProgramming.chooseVideoTrack({
     clips: [..._videoCatalog.values()].flat().filter(c => !_videoPlanOmit.has(String(c.ratingKey)) && !manualKeys.has(String(c.ratingKey))),
     current: _withVideoSource(current),
     history: _videoMode.clips.slice(0, _videoMode.index).map(_withVideoSource),
-    profiles: _videoProfiles, records: videoSkipTracker.snapshot(),
+    profiles: _videoProfiles, records: videoSkipTracker.snapshot(), ..._videoProgramOptions(),
     skips: _videoSkipPressure.count, skipThreshold: cfg.SKIP_STEER_THRESHOLD,
     pick: _lanePickFn,
   });
@@ -1428,6 +1456,7 @@ async function advanceVideoMode({ skipped = false } = {}) {
         _videoSkipPressure.count++;
       } else _videoSkipPressure.count = 0;
     }
+    _syncVideoProgram();
     let next = _videoMode.index + 1;
     if (!skipped && _videoMode.repeat === "one") next = _videoMode.index;
 
@@ -2600,7 +2629,7 @@ app.get("/admin/video/queue", (req, res) => {
     active: _videoMode.active, paused: _videoMode.paused, transitioning: !!(_radioReturn || _videoTransitionInFlight),
     playlistKey: _videoMode.playlistKey, title: _videoMode.playlistTitle,
     index: _videoMode.index, repeat: _videoMode.repeat, shuffle: _videoMode.shuffle, adaptive: _videoMode.adaptive, autoProgram: _videoMode.autoProgram,
-    daypart: videoProgramming.daypartForDate().label,
+    daypart: videoProgramming.daypartForDate().label, manualUntil: _videoMode.manualUntil || 0,
     neighborhood: videoProgramming.neighborhoodForTitle(_videoMode.playlistTitle)?.name || "",
     positionMs: _videoSeek?.positionMs ?? (_videoMode.positionMs || 0),
     durationMs: _videoMode.durationMs || _videoMeta?.duration || 0,
@@ -2727,7 +2756,7 @@ app.post("/admin/video/play/:playlistKey", async (req, res) => {
   if (!/^\d+$/.test(key)) return res.status(400).json({ ok: false, error: "invalid_playlist_key" });
   const ratingKey = String(req.body?.ratingKey || "");
   const adaptiveDefaults = req.body?.autoProgram === true;
-  const r = await enterVideoMode(key, { ratingKey, autoProgram: adaptiveDefaults || !!ratingKey, adaptiveDefaults });
+  const r = await enterVideoMode(key, { ratingKey, autoProgram: adaptiveDefaults || !!ratingKey, adaptiveDefaults, manualSelection: true });
   if (!r.ok) return res.status(400).json({ ok: false, error: r.reason });
   try { await pollSessions(); } catch (_) {}
   res.json({ ok: true, title: r.title, clips: r.clips, mode: r.mode, manualUntil: r.manualUntil });
