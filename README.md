@@ -55,6 +55,23 @@ Rotation uses listening history to answer the first. Sequencing looks at the rec
 
 TV generally aims for **10–15 compatible videos** in one musical style. That's a guide. A crossover record can open the door from club rap to rhythmic R&B while the room still has energy.
 
+## Intelligent automation
+
+RSVP is designed to run throughout the day without constant human intervention.
+
+The Raspberry Pi coordinates the work behind the scenes.
+
+- **Programming.** Radio and TV follow their own schedules, plan upcoming selections, and ease between musical styles.
+- **Rotation.** Listening history and skips help shape what plays next.
+- **Playback.** When I switch stations, RSVP hands playback from one to the other.
+- **Artwork and lighting.** Local sunrise and civil dusk guide the artwork transitions and Hue color changes.
+- **Manual control.** I can choose a direction from my phone. When a timed override expires, automatic scheduling resumes.
+- **Recovery.** RSVP saves session information to help restore playback after an interruption.
+
+When I want to take control, I can. When I'm ready to step away, RSVP takes over again.
+
+**The goal is to automate the work while preserving the judgment of a DJ.**
+
 ## The programming clocks
 
 Both stations use local time. Each has its own way of moving through the day.
@@ -93,6 +110,12 @@ By default, two consecutive skips within ten minutes can prompt a change of musi
 
 The TV artwork follows local sunrise and civil dusk. A gradual reveal moves from the sky through the skyline to the waterfront. Subtle movement in the water keeps the scene alive. The time, weather, and upcoming music are visible at a glance.
 
+| Day | Night |
+| --- | --- |
+| ![Daytime Radio preview with Tamia playing over the sunlit waterfront](assets/screenshots/day.webp) | ![Nighttime Radio preview with Tevin Campbell playing over the illuminated skyline](assets/screenshots/night.webp) |
+
+*RSVP Radio previews using the real interface with sample playback, time, and weather data.*
+
 In video mode, the player preserves the picture's proportions. My Pi also uses a softly blurred background to fill the space beside some narrower videos. That customization is specific to my installation.
 
 ## Lighting and atmosphere
@@ -106,6 +129,10 @@ In my current setup, the audio analyzer measures the Pi's playback signal for mo
 From a phone, tablet, or computer on the home network, I can switch stations, control playback, see what's coming up, select a video playlist, and adjust the lights.
 
 When I choose a supported playlist in adaptive TV mode, that choice can guide the next **four hours**. I can return to the automatic schedule sooner.
+
+<img src="assets/screenshots/remote.webp" width="360" alt="RSVP Remote with TV controls and four upcoming videos">
+
+*The mobile remote showing a snapshot of the TV queue.*
 
 ## An evening with RSVP
 
