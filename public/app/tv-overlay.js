@@ -9,7 +9,7 @@
   const timeZone = "America/Kentucky/Louisville";
   let lastRatingKey = "", lastMediaType = "", lastQueueKey = "", visibleAudio = false, visibleQueue = false, paused = true, baselineMs = 0, baselineAt = 0, lengthMs = 0;
   let queueLoading = false, queueFetchedAt = 0;
-  let renderedQueue = "";
+  let renderedQueue = "", lastArtAttempt = 0;
   let verifiedQueue = []; // Only items returned from the active playback queue.
 
   function formatTime(ms) {
@@ -49,7 +49,11 @@
     const available = payload?.available === true;
     const tv = lastMediaType === "video";
     const signature = JSON.stringify([tv,available,tracks.slice(0,4)]);
-    if (signature === renderedQueue) return;
+    if (signature === renderedQueue) {
+      const failed = (safeArt(tracks[0]?.artUrl) && featured.hidden) || tracks.slice(1,4).some((track,i) => safeArt(track.artUrl) && strip.children?.[i]?.querySelector?.("img")?.hidden);
+      if (!failed || Date.now() - lastArtAttempt < 12000) return;
+    }
+    lastArtAttempt = Date.now();
     renderedQueue = signature;
     const first = tracks[0];
     title.textContent = first?.title || (available ? "Nothing queued" : "Queue unavailable");
@@ -103,7 +107,7 @@
   async function updateQueue(force = false) {
     if (queueLoading || !visibleQueue) return;
     const now = Date.now();
-    const refreshMs = lastMediaType === "video" && (verifiedQueue.length < 4 || verifiedQueue.some(t => !safeArt(t.artUrl))) ? 2000 : 12000;
+    const refreshMs = lastMediaType === "video" ? 2000 : 12000;
     if (!force && now - queueFetchedAt < refreshMs) return;
     queueLoading = true;
     queueFetchedAt = now;

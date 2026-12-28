@@ -102,7 +102,17 @@ function resolveAppleRecording(results,labels) {
     return [name,first].some(x=>normal(x)===a) && appleTitle(rec.trackName,a)===t &&
       typeof rec.collectionName==="string" && !!appleArtUrl(rec.artworkUrl100);
   });
-  const original=matching.filter(rec=>!/\b(?:greatest hits|best of|essential|anthology|compilation)\b/i.test(rec.collectionName));
+  const original=matching.filter(rec=>{
+    if (/\b(?:greatest hits|best of|essential|anthology|compilation|DJ mix|mixed by)\b/i.test(rec.collectionName)) return false;
+    // A song may appear on a DJ compilation even when its recording artist matches.
+    // Where Apple provides the collection artist, require the original lead or
+    // matching collaborative credit before trusting the collection artwork.
+    const collection=String(rec.collectionArtistName||"");
+    if (rec.collectionArtistId && rec.artistId && rec.collectionArtistId===rec.artistId) return true;
+    if (!collection) return true;
+    const first=collection.split(/,\s+|\s+&\s+|\s+and\s+/i)[0];
+    return [collection,first,lead(collection)].some(x=>normal(x)===a);
+  });
   const byAlbum=new Map();
   for (const rec of original) {
     const album=rec.collectionName;

@@ -962,7 +962,7 @@ async function fetchVideoPlaylistItems(playlistKey) {
         const file = /<Part\b[^>]*\bfile="([^"]*)"/i.exec(m[2] || "");
         const fileName = file ? _xmlDecodeAttr(file[1]).split(/[\\/]/).pop() : "";
         const title = titleM ? _xmlDecodeAttr(titleM[1]) : keyM[1];
-        out.push({ ratingKey: keyM[1], title, ...(fileName ? { fileName } : {}) });
+        out.push({ ratingKey: keyM[1], title, durationMs: Number(/\bduration="(\d+)"/i.exec(attrs)?.[1]) || 0, ...(fileName ? { fileName } : {}) });
       }
     }
     return out;
@@ -1189,8 +1189,10 @@ async function enterVideoMode(playlistKey, {
   let selected = ratingKey ? clips.findIndex(c => c.ratingKey === ratingKey) : selectedIndex;
   if (autoProgram && selected === null && !resumeQueue) {
     const records = videoSkipTracker.snapshot();
+    const startDate = new Date();
     const eligible = clips.map((clip,index) => ({ clip,index }))
-      .filter(({clip}) => (records[clip.ratingKey]?.strikes || 0) < 5);
+      .filter(({clip}) => (records[clip.ratingKey]?.strikes || 0) < 5 &&
+        (manualSelection || videoProgramming.videoEraEligible(videoProgramming.videoProfile(clip, _videoProfiles).era, startDate)));
     if (!eligible.length) return { ok: false, reason: "no_eligible_videos" };
     const alternatives = eligible.filter(({clip}) => clip.ratingKey !== previous.clips[previous.index]?.ratingKey);
     const choices = alternatives.length ? alternatives : eligible;
@@ -1336,11 +1338,11 @@ function _withVideoSource(clip) {
     playlistTitle: clip.playlistTitle || _videoMode.playlistTitle };
 }
 
-function _discardVideoAutoFuture() {
+function _discardVideoAutoFuture(programKey = "") {
   if (!_videoMode.autoProgram) return;
   const clips = _videoMode.clips;
   const start = _videoMode.index + 1;
-  clips.splice(start, clips.length - start, ...clips.slice(start).filter(c => c.manual));
+  clips.splice(start, clips.length - start, ...clips.slice(start).filter(c => c.manual || (programKey && c.programKey === programKey)));
 }
 
 // Clock changes invalidate automatic lookahead, never the playing clip or
@@ -1355,7 +1357,7 @@ function _syncVideoProgram(date = new Date()) {
     _videoMode.manualUntil = 0;
     _videoMode.manualTitle = "";
   }
-  _discardVideoAutoFuture();
+  _discardVideoAutoFuture(key);
   _videoQueueRevision++;
   _persistRuntimeState();
 }
@@ -1385,20 +1387,23 @@ async function _fillVideoQueue() {
   try {
     const catalog = [..._videoCatalog.values()].flat();
     if (!catalog.length) return;
-    const sequence = state.clips.map(_withVideoSource);
+    const durations = new Map(catalog.map(c => [String(c.ratingKey), c.durationMs || 0]));
+    const sequence = state.clips.map(c => ({..._withVideoSource(c), durationMs:c.durationMs || durations.get(String(c.ratingKey)) || 0}));
     const added = [];
     const records = videoSkipTracker.snapshot();
     for (let i = 0; i < needed && valid(); i++) {
       const anchor = sequence.at(-1);
+      const remaining = Math.max(0,(state.durationMs || sequence[state.index]?.durationMs || 0)-(state.positionMs || 0));
+      const projectedDate = new Date(programOptions.date.getTime() + remaining + sequence.slice(state.index+1).reduce((sum,c)=>sum+(c.durationMs || 0),0));
       const exclude = new Set([...sequence.slice(-50).map(c => String(c.ratingKey)), ..._videoPlanOmit]);
       const result = await videoProgramming.chooseVideoTrack({
         clips: catalog.filter(c => !exclude.has(String(c.ratingKey))),
         current: anchor, history: sequence.slice(0,-1),
-        profiles: _videoProfiles, records, skips: 0, ...programOptions,
+        profiles: _videoProfiles, records, skips: 0, ..._videoProgramOptions(projectedDate),
         skipThreshold: cfg.SKIP_STEER_THRESHOLD,
       });
       if (!result?.clip) break;
-      const clip = { ...result.clip };
+      const clip = { ...result.clip, programKey:videoProgramming.videoProgramKey(state,projectedDate) };
       added.push(clip);
       sequence.push(clip);
     }
@@ -1444,7 +1449,7 @@ async function advanceVideoMode({ skipped = false } = {}) {
     const finished = _videoMode.clips[_videoMode.index];
     const pct = _videoMode.durationMs > 0 ? Math.min(1, _videoMode.positionMs / _videoMode.durationMs) : 0;
     if (finished) {
-      const item = { ratingKey: finished.ratingKey, title: finished.title, artist: _videoMode.playlistTitle };
+      const item = { ratingKey: finished.ratingKey, title: finished.title, artist: finished.artist || "", fileName: finished.fileName || "" };
       try {
         if (skipped) videoSkipTracker.recordSkip(item, pct);
         else videoSkipTracker.recordPlay(item);
@@ -1468,19 +1473,35 @@ async function advanceVideoMode({ skipped = false } = {}) {
     const nextPlayedToday = autoAdvance && nextClip && !videoProgramming.unplayedVideoClips(
       [nextClip], videoSkipTracker.snapshot(), new Date(),
       [..._videoCatalog.values()].flat().concat(_videoMode.clips)).length;
-    if (autoAdvance && (!nextClip || nextPlayedToday || _videoSkipPressure.count >= cfg.SKIP_STEER_THRESHOLD)) {
+    const skipPivot = _videoSkipPressure.count >= cfg.SKIP_STEER_THRESHOLD;
+    const nextIneligible = autoAdvance && nextClip && !videoProgramming.videoQueueEligible(_withVideoSource(nextClip),_withVideoSource(finished),_videoProfiles,new Date(),_videoProgramOptions().manualTitle);
+    if (nextIneligible) _discardVideoAutoFuture();
+    if (autoAdvance && (!nextClip || nextPlayedToday || skipPivot || nextIneligible)) {
       const instance = videoEvent.activePlaybackId(_videoMode);
       const chosen = await _chooseAutoVideo();
       if (!_videoMode.active || videoEvent.activePlaybackId(_videoMode) !== instance) return;
-      if (chosen) {
+      // Keep the advertised next item when the selector can offer only another
+      // already-played fallback. Still steer on deliberate skips and prefer
+      // a genuinely fresh alternative whenever one becomes available.
+      const chosenFresh = chosen && videoProgramming.unplayedVideoClips(
+        [chosen], videoSkipTracker.snapshot(), new Date(),
+        [..._videoCatalog.values()].flat().concat(_videoMode.clips)).length > 0;
+      if (chosen && (!nextClip || skipPivot || chosenFresh || nextIneligible)) {
         const played = _videoMode.clips.slice(0, _videoMode.index + 1).slice(-48);
         const manual = _videoMode.clips.slice(next).filter(clip => clip.manual);
         _videoMode.clips = [...played, chosen, ...manual];
         next = played.length;
       }
     }
+    if (nextIneligible && next >= _videoMode.clips.length) {
+      _videoMode.positionMs=0;
+      await exitVideoMode("admin-stop");
+      return;
+    }
     if (next >= _videoMode.clips.length) {
-      if (_videoMode.repeat === "off" || (_videoMode.autoProgram && _videoMode.adaptive &&
+      const blockedWrap = autoAdvance && !_videoProgramOptions().manualTitle &&
+        !videoProgramming.videoEraEligible(videoProgramming.videoProfile(_videoMode.clips[0], _videoProfiles).era, new Date());
+      if (blockedWrap || _videoMode.repeat === "off" || (_videoMode.autoProgram && _videoMode.adaptive &&
           (videoSkipTracker.getStatus(finished?.ratingKey)?.strikes || 0) >= 5)) {
         _videoMode.positionMs = 0;
         await exitVideoMode("admin-stop");
@@ -1552,7 +1573,7 @@ const _videoMediaManifest = videoMedia.readVideoMediaManifest(process.env.VIDEO_
 const _externalVideoMetadata = videoMedia.createExternalMetadata();
 function _videoPresentation(labels, file) {
   const verified = _videoMediaManifest.metadata(file);
-  if (verified) return {...verified,artUrl:"/video-cover/"+verified.releaseGroup};
+  if (verified) return {...verified,artUrl:videoMedia.appleArtUrl(verified.artwork) ? "/video-art?url="+encodeURIComponent(verified.artwork) : "/video-cover/"+verified.releaseGroup};
   const local = trackDJ?.status()?.catalog === "ready" ? trackDJ.albumInfo(labels.artist,labels.lookupTitle) : null;
   const art = local && !/www\.|https?:\/\/|\.com\b/i.test(local.album || "") ? buildPlexArtUrl(local.thumb) : "";
   if (art) return {...local,artUrl:"/art?url="+encodeURIComponent(art)};
@@ -3247,11 +3268,19 @@ app.get("/video-cover/:group", (req,res) => {
   res.redirect(302,"https://coverartarchive.org/release-group/"+req.params.group+"/front-250");
 });
 // Public cover images only; never proxy Apple audio/preview URLs.
-app.get("/video-art", (req,res) => {
+app.get("/video-art", async (req,res) => {
   const url=videoMedia.appleArtUrl(req.query.url);
   if (!url) return res.status(400).end();
-  res.setHeader("Cache-Control","private, max-age=3600");
-  res.redirect(302,url);
+  try {
+    const response=await fetch(url,{signal:AbortSignal.timeout(7000),redirect:"error"});
+    const type=response.headers.get("content-type")||"";
+    if (!response.ok || !/^image\/(?:jpeg|png|webp)(?:;|$)/i.test(type) || Number(response.headers.get("content-length")||0)>2*1024*1024) return res.status(502).end();
+    const image=Buffer.from(await response.arrayBuffer());
+    if (image.length>2*1024*1024) return res.status(502).end();
+    res.setHeader("Content-Type",type);
+    res.setHeader("Cache-Control","private, max-age=3600");
+    res.send(image);
+  } catch { res.status(502).end(); }
 });
 app.get("/art", async (req, res) => {
   const rawUrl = req.query.url;

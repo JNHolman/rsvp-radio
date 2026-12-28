@@ -28,8 +28,8 @@ test("TV uses its own local dayparts and selects the agreed video neighborhoods"
     [4, "Lounge", ["Lounge"]],
     [6, "Soul Sessions", ["Lounge"]],
     [8, "Grown & Smooth", ["Lounge"]],
-    [10, "R&B Day Party", ["Cookout Hits"]],
-    [12, "Cookout", ["Cookout Hits"]],
+    [10, "R&B Day Party", ["Cookout Hits","90s Essentials","2000s Hits"]],
+    [12, "Cookout", ["Cookout Hits","90s Essentials","2000s Hits"]],
     [14, "Throwbacks", ["Cookout Hits", "90s Essentials", "2000s Hits"]],
     [16, "Club / Party Rap", ["Game Night", "Party / Club Rap"]],
     [18, "Game Night", ["Game Night", "Party / Club Rap"]],
@@ -93,7 +93,7 @@ test("tempo evidence requires the exact video edit and accepts half-time notatio
   assert.equal(tempoGap(90,180),0);
 });
 
-test("same-day video decisions favor unplayed songs across playlists and edits", async () => {
+test("rolling 24-hour TV protection favors unplayed recordings across playlists and edits", async () => {
   const { chooseVideoTrack, unplayedVideoClips } = require("../../intelligence/video-programming");
   const clip = (ratingKey, fileName, playlistTitle="2000s Hits") => ({ ratingKey, fileName, title:fileName, playlistTitle });
   const current = clip("1", "A - Current.mp4");
@@ -106,7 +106,7 @@ test("same-day video decisions favor unplayed songs across playlists and edits",
     "5": { history:[{type:"redemption",ts:new Date(2026,11,21,23,59).getTime()}] },
   };
   const clips = [repeated,alternate,fresh,yesterday];
-  assert.deepEqual(unplayedVideoClips(clips,records,at(18)).map(c=>c.ratingKey),["4","5"]);
+  assert.deepEqual(unplayedVideoClips(clips,records,at(18)).map(c=>c.ratingKey),["4"]);
   const profiles = new Map([current,repeated,alternate,fresh,yesterday].map(c=>[
     c.fileName.replace(".mp4","").toLowerCase(),{bpm:100,era:2000}
   ]));
@@ -115,8 +115,9 @@ test("same-day video decisions favor unplayed songs across playlists and edits",
   assert.ok(["4","5"].includes(result.clip.ratingKey));
   // Fall back to an already heard record only if no compatible fresh one is left.
   assert.ok(["2","3"].includes((await chooseVideoTrack({...opts,clips:[repeated,alternate]})).clip.ratingKey));
-  // The same persisted history resets at the local calendar-day boundary.
-  assert.equal(unplayedVideoClips([repeated,alternate],records,new Date(2026,11,23,0)).length,2);
+  // A calendar boundary does not reset the rolling protection.
+  assert.equal(unplayedVideoClips([repeated,alternate],records,new Date(2026,11,23,0)).length,0);
+  assert.equal(unplayedVideoClips([repeated,alternate],records,new Date(2026,11,23,11)).length,2);
 });
 
 test("same-day protection is not dropped by relaxing artist or tempo spacing", async () => {
@@ -133,7 +134,7 @@ test("22:00 programmed mood gates next selection even when the current 90s pocke
   const { chooseVideoTrack, videoProgramKey } = require("../../intelligence/video-programming");
   const v=(ratingKey,playlistTitle)=>({ratingKey,playlistTitle,fileName:"A"+ratingKey+" - Song.mp4"});
   const current=v("1","90s Hits"), more90s=v("2","90s Hits"), evening=v("3","Blend / Rap-R&B"), slow=v("4","2000s Slow Jams");
-  const profiles=new Map([[ "a1 - song",{bpm:100} ],["a2 - song",{bpm:100}],["a3 - song",{bpm:115}],["a4 - song",{bpm:60}]]);
+  const profiles=new Map([[ "a1 - song",{era:2000,bpm:100} ],["a2 - song",{era:2000,bpm:100}],["a3 - song",{era:2000,bpm:115}],["a4 - song",{era:2000,bpm:60}]]);
   const opts={current,clips:[more90s,evening,slow],profiles,date:at(22),respectProgram:true,random:()=>0};
   assert.equal((await chooseVideoTrack(opts)).clip.ratingKey,"3");
   assert.equal((await chooseVideoTrack({...opts,manualTitle:"90s Hits"})).clip.ratingKey,"2");
@@ -146,9 +147,9 @@ test("22:00 programmed mood gates next selection even when the current 90s pocke
 test("scheduled block still chooses a fresh eligible record if usual tempo transition is unavailable", async () => {
   const {chooseVideoTrack}=require("../../intelligence/video-programming");
   const v=(ratingKey,playlistTitle)=>({ratingKey,playlistTitle,fileName:"A"+ratingKey+" - Song.mp4"});
-  const current=v("1","90s Hits"), nostalgia=v("2","90s Hits"), stale=v("3","Blend / Rap-R&B"), fresh=v("4","2000s Slow Jams");
+  const current=v("1","90s Hits"), nostalgia=v("2","90s Hits"), stale=v("3","Blend / Rap-R&B"), fresh=v("4","Blend / Rap-R&B");
   const result=await chooseVideoTrack({current,clips:[nostalgia,stale,fresh],date:at(22),respectProgram:true,
-    profiles:new Map([["a1 - song",{bpm:100}],["a2 - song",{bpm:100}],["a3 - song",{bpm:100}],["a4 - song",{bpm:70}]]),
+    profiles:new Map([["a1 - song",{era:2000,bpm:100}],["a2 - song",{era:2000,bpm:100}],["a3 - song",{era:2000,bpm:100}],["a4 - song",{era:2000,bpm:70}]]),
     records:{"3":{history:[{ts:at(12).getTime()}]}},random:()=>0});
   assert.equal(result.clip.ratingKey,"4");
 });
@@ -191,4 +192,113 @@ test("a pocket can continue to fifteen for a better bridge, then favors a relaxe
   const opts={current,clips:[same,other],profiles,date:at(6),respectProgram:true,random:()=>0};
   assert.equal((await chooseVideoTrack({...opts,history:history.slice(0,9)})).clip.ratingKey,"b");
   assert.equal((await chooseVideoTrack({...opts,history})).clip.ratingKey,"c");
+});
+
+test("clock cues share the same four programming arcs without resetting inner-hour lookahead",()=>{
+  const {videoProgramKey}=require("../../intelligence/video-programming");
+  const keys=[4,6,8,10,12,14,16,18,20,22,0,2].map(h=>videoProgramKey({},at(h)));
+  assert.deepEqual(keys,["clock:4","clock:4","clock:4","clock:10","clock:10","clock:10","clock:16","clock:16","clock:16:cooling","clock:22","clock:22:after-midnight","clock:22:after-midnight"]);
+});
+test("daytime rap streak returns to R&B; explicit manual rap retains the lane", async()=>{
+  const {chooseVideoTrack}=require("../../intelligence/video-programming");
+  const v=(key,playlistTitle)=>({ratingKey:key,playlistTitle,fileName:key+" - Song.mp4"});
+  const history=["r1","r2","r3"].map(k=>v(k,"Throwback Hits"));
+  const current=v("r4","Throwback Hits"),rap=v("r5","Throwback Hits"),rnb=v("b1","Throwback Hits");
+  const profiles=new Map([...history,current,rap,rnb].map(c=>[c.fileName.toLowerCase().replace(".mp4",""),{bpm:100,era:2000,genre:c===rnb?"R&B":"Hip-Hop & Rap"}]));
+  const opts={current,clips:[rap,rnb],history,profiles,date:at(14),respectProgram:true,random:()=>0};
+  assert.equal((await chooseVideoTrack(opts)).clip.ratingKey,"b1");
+  assert.equal((await chooseVideoTrack({...opts,manualTitle:"Throwback Hits"})).clip.ratingKey,"r5");
+});
+test("twelve consecutive nostalgia videos return to a daytime core neighborhood", async()=>{
+  const {chooseVideoTrack}=require("../../intelligence/video-programming");
+  const v=(key,playlistTitle)=>({ratingKey:key,playlistTitle,fileName:key+" - Song.mp4"});
+  const history=Array.from({length:11},(_,i)=>v("h"+i,i%2?"90s Hits":"Throwback Hits"));
+  const current=v("a","Throwback Hits"),nostalgia=v("n","2000s Hits"),core=v("c","R&B Day Party");
+  const profiles=new Map([...history,current,nostalgia,core].map(c=>[c.fileName.toLowerCase().replace(".mp4",""),{bpm:100,era:1990,genre:"R&B"}]));
+  assert.equal((await chooseVideoTrack({current,clips:[nostalgia,core],history,profiles,date:at(12),respectProgram:true,random:()=>0})).clip.ratingKey,"c");
+});
+
+test("evening exits rap through crossover before upbeat R&B, then through groove and smooth before slow jams",async()=>{
+  const {chooseVideoTrack}=require("../../intelligence/video-programming");
+  const clip=(key,primary,genre="R&B",bpm=96)=>({ratingKey:key,fileName:key+" - Song.mp4",playlistTitle:primary,genre,bpm});
+  const rap=clip("rap","Game Night","Hip-Hop & Rap"),mix=clip("mix","Blend / Rap-R&B"),up=clip("up","R&B Party / Uptempo"),day=clip("day","R&B Day Party"),smooth=clip("smooth","Grown & Smooth"),slow=clip("slow","Ultimate Slow Jams");
+  const all=[rap,mix,up,day,smooth,slow];
+  for(const [current,target,hour] of [[rap,mix,20],[mix,up,21],[up,day,22],[day,smooth,23],[smooth,slow,23]]) {
+    const history=Array.from({length:10},(_,i)=>clip("h"+i,current.playlistTitle,current.genre));
+    const profiles=new Map([...all,...history].map(c=>[c.fileName.toLowerCase().replace(".mp4",""),{bpm:c.bpm,era:2000,genre:c.genre}]));
+    const result=await chooseVideoTrack({clips:all.filter(c=>c!==current),current,history,profiles,date:at(hour),respectProgram:true,random:()=>0});
+    assert.equal(result.clip.ratingKey,target.ratingKey,current.playlistTitle+" → "+target.playlistTitle);
+  }
+});
+test("manual Game Night keeps its chosen direction while automatic afternoon builds through crossover",async()=>{
+  const {chooseVideoTrack}=require("../../intelligence/video-programming");
+  const v=(key,playlistTitle,genre)=>({ratingKey:key,playlistTitle,fileName:key+" - Song.mp4",genre});
+  const day=v("day","R&B Day Party","R&B"),blend=v("blend","Blend / Rap-R&B","Hip-Hop & Rap"),game=v("game","Game Night","Hip-Hop & Rap"),game2=v("game2","Game Night","Hip-Hop & Rap"),up=v("up","R&B Party / Uptempo","R&B");
+  const profiles=new Map([day,blend,game,game2,up].map(c=>[c.fileName.toLowerCase().replace(".mp4",""),{bpm:99,era:2010,genre:c.genre}]));
+  const choose=(current,clips,date,manualTitle="")=>chooseVideoTrack({current,clips,date,manualTitle,profiles,respectProgram:true,random:()=>0});
+  assert.equal((await choose(day,[blend,game,up],at(16))).clip.ratingKey,"blend");
+  assert.equal((await choose(game,[blend,game2,up],at(22),"Game Night")).clip.ratingKey,"game2");
+});
+test("an expired late-night rap override uses an R&B crossover bridge without playing another rap record",async()=>{
+  const {chooseVideoTrack}=require("../../intelligence/video-programming");
+  const v=(key,playlistTitle,genre)=>({ratingKey:key,playlistTitle,fileName:key+" - Song.mp4",genre});
+  const rap=v("rap","Game Night","Hip-Hop & Rap"),bridge=v("bridge","Blend / Rap-R&B","R&B"),rapBridge=v("rapbridge","Blend / Rap-R&B","Hip-Hop & Rap"),slow=v("slow","Ultimate Slow Jams","R&B");
+  const profiles=new Map([rap,bridge,rapBridge,slow].map(c=>[c.fileName.toLowerCase().replace(".mp4",""),{bpm:90,era:2000,genre:c.genre}]));
+  assert.equal((await chooseVideoTrack({current:rap,clips:[bridge,rapBridge,slow],date:at(1),profiles,respectProgram:true,random:()=>0})).clip.ratingKey,"bridge");
+});
+
+test("song energy and measured rhythm are invariant across playlist memberships",()=>{
+  const {videoProfile}=require("../../intelligence/video-programming");
+  const a={ratingKey:"1",fileName:"Ciara - Oh (Clean).mp4",playlistTitle:"R&B Day Party"};
+  const p=new Map([["ciara - oh (clean)",{bpm:128,feltBpm:64,energy:2,energySource:"user-editorial",rhythm:Array(13).fill(.25),neighborhoods:["R&B Day Party","Soul Sessions"],groove:"half-time rhythmic R&B"}]]);
+  const x=videoProfile(a,p),y=videoProfile({...a,playlistTitle:"Soul Sessions"},p);
+  assert.equal(x.energy,2);assert.equal(y.energy,2);assert.equal(y.feltBpm,64);assert.deepEqual(x.rhythm,y.rhythm);
+});
+
+test("the observed All Dere to Brown Sugar seam cannot enter via a broad playlist or boundary fallback",async()=>{
+ const p=require("../../intelligence/video-programming");
+ const dere={ratingKey:"12067",fileName:"GloRilla, Moneybagg Yo - All Dere (Clean).mp4",playlistTitle:"Party / Club Rap"};
+ const brown={ratingKey:"12367",fileName:"D'Angelo - Brown Sugar (request) (Clean).mp4",playlistTitle:"Blend / Rap-R&B"};
+ const profiles=new Map([
+  ["glorilla, moneybagg yo - all dere (clean)",{bpm:87,era:2020,genre:"Hip-Hop & Rap",estimatedEnergy:4,energySource:"acoustic-estimate",energyConfidence:.787,neighborhoods:["Game Night","Party / Club Rap","Twerk"]}],
+  ["d'angelo - brown sugar (request) (clean)",{bpm:83,era:1990,genre:"R&B",energy:2,energySource:"matched-radio",neighborhoods:["Blend / Rap-R&B","Game Night","R&B Day Party","Ultimate Slow Jams"]}]
+ ]);
+ assert.equal(p.videoAffinity(p.videoProfile(dere,profiles),p.videoProfile(brown,profiles)),null);
+ const aliases=["Blend / Rap-R&B","Game Night","R&B Day Party","Ultimate Slow Jams"].map(playlistTitle=>({...brown,playlistTitle}));
+ for(const c of aliases)assert.equal(p.videoQueueEligible(c,dere,profiles,at(19)),false);
+ assert.equal(await p.chooseVideoTrack({clips:aliases,current:dere,profiles,date:at(19),respectProgram:true,random:()=>0}),null);
+ assert.equal(p.videoQueueEligible(brown,dere,profiles,at(19),"Game Night"),true);
+});
+test("a proxy-energy slow playlist cannot bypass the gradual late-night bridge",async()=>{
+ const p=require("../../intelligence/video-programming");
+ const rap={ratingKey:"r",fileName:"Rap - Song.mp4",playlistTitle:"Game Night"};
+ const bridge={ratingKey:"b",fileName:"Singer - Bridge.mp4",playlistTitle:"Blend / Rap-R&B"};
+ const slow={ratingKey:"s",fileName:"Singer - Slow.mp4",playlistTitle:"Ultimate Slow Jams"};
+ const profiles=new Map([
+  ["rap - song",{bpm:90,genre:"Hip-Hop & Rap",era:2000}],
+  ["singer - bridge",{bpm:90,genre:"R&B",era:2000}],
+  ["singer - slow",{bpm:90,genre:"R&B",era:2000,neighborhoods:["Game Night","R&B Day Party","Ultimate Slow Jams"]}]
+ ]);
+ assert.equal(p.videoProfile(slow,profiles).energy,3);
+ assert.equal(p.videoQueueEligible(slow,rap,profiles,at(22)),false);
+ const selected=await p.chooseVideoTrack({clips:[slow,bridge],current:rap,profiles,date:at(22),respectProgram:true,random:()=>0});
+ assert.equal(selected.clip.ratingKey,"b");
+});
+
+test("automatic overnight TV requires a verified 1990+ recording even on skip and fallback", async()=>{
+  const p=require("../../intelligence/video-programming");
+  const clip=k=>({ratingKey:k,fileName:k+" - Song.mp4",playlistTitle:"Soul Sessions"});
+  const current=clip("seed"), old=clip("old"), modern=clip("modern"), unknown=clip("unknown");
+  const profiles=new Map([["old - song",{era:1980}],["modern - song",{era:1990}]]);
+  const options={current,profiles,clips:[old,unknown],respectProgram:true,date:at(22)};
+  for(const hour of [22,23,0,3]){
+    const date=at(hour);
+    for(const skips of [0,2]){
+      assert.equal(await p.chooseVideoTrack({...options,date,skips}),null);
+      assert.equal((await p.chooseVideoTrack({...options,date,skips,clips:[old,unknown,modern]})).clip.ratingKey,"modern");
+    }
+    assert.equal(p.videoQueueEligible(old,current,profiles,date,"Soul Sessions"),true);
+    assert.equal(p.videoQueueEligible(unknown,current,profiles,date),false);
+  }
+  for(const hour of [4,21]) assert.equal(p.videoEraEligible(1980,at(hour)),true);
 });

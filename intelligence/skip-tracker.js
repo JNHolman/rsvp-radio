@@ -20,6 +20,7 @@ function createTracker(dataPath) {
     ratingKey: String(track.ratingKey),
     title: track.title || "",
     artist: track.artist || "",
+    ...(track.fileName ? { fileName: track.fileName } : {}),
     strikes: 0,
     softStrikes: 0,
     cooldownUntil: 0, // legacy field retained; Plex rating is the rotation gate
@@ -35,6 +36,7 @@ function createTracker(dataPath) {
     e.plays = (e.plays || 0) + 1;
     e.title = track.title || e.title;
     e.artist = track.artist || e.artist;
+    if (track.fileName) e.fileName = track.fileName;
     e.cooldownUntil = 0;
 
     if (e.strikes < 5) { // five strikes is permanent exile
@@ -92,6 +94,7 @@ function createTracker(dataPath) {
     e.cooldownUntil = 0;
     e.title = track.title || e.title;
     e.artist = track.artist || e.artist;
+    if (track.fileName) e.fileName = track.fileName;
     e.history.push({
       type: played < 0.25 ? "hard" : "soft",
       pct: Math.round(played * 100),

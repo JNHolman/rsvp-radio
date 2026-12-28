@@ -24,7 +24,7 @@ const _el = {
 let _prev = { playing: null, title: null, artist: null, album: null, artUrl: null, mode: null, isVideo: null, ratingKey: null, playbackId: "" };
 
 // ── In-flight guard ───────────────────────────────────────────────────────────
-let _busy = false;
+let _busy = false, _lastArtAttempt = 0;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -72,6 +72,7 @@ function _showCard(on) {
 }
 
 function _setArt(url) {
+  _lastArtAttempt = Date.now();
   const img = _el.img;
   img.style.display = "none";
   _el.ph.style.display = "grid";
@@ -312,7 +313,7 @@ async function poll() {
 
     // Artwork — write only on change
     const url = _artUrl(state);
-    if (url !== _prev.artUrl) {
+    if (url !== _prev.artUrl || (url && _el.img.style.display === "none" && Date.now()-_lastArtAttempt >= 12000)) {
       _prev.artUrl = url;
       _setArt(url);
     }

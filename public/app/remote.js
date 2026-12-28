@@ -1,8 +1,8 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const shortPlaylist = value => String(value || "").replace(/^RSVP TV\s*[-–]\s*/i, "");
-let state = {}, queue = { clips: [], revision: null }, playlists = [], selected = "", tab = "browse";
-let busy = false, polling = false, dragging = false, queryGeneration = 0, renderedRevision = null, renderedArtRevision = null;
+let state = {}, queue = { clips: [], revision: null }, playlists = [], selected = "", tab = "queue";
+let busy = false, polling = false, dragging = false, queryGeneration = 0, renderedRevision = null, renderedArtRevision = null, renderedMediaKey = null, artRetryAt = 0, queueArtRetryAt = 0, queueArtPending = false;
 const cache = new Map();
 
 async function api(path, body) {
@@ -32,7 +32,8 @@ async function refresh() {
     queue = { ...queue, ...nextQueue };
     state = nextState;
     renderNow();
-    if (tab === "queue" && (renderedRevision !== queue.revision || renderedArtRevision !== queue.artRevision)) renderQueue();
+    if ($("message").textContent.startsWith("Connection unavailable:")) message("");
+    if (tab === "queue" && (renderedRevision !== queue.revision || renderedArtRevision !== queue.artRevision || renderedMediaKey !== String(state.media?.ratingKey || "") || (queueArtPending && Date.now() >= queueArtRetryAt))) renderQueue();
   } catch (error) { message("Connection unavailable: " + error.message); }
   finally { polling = false; }
 }
@@ -50,7 +51,8 @@ function renderNow() {
   const artImg = $("art"), artFallback = $("artFallback");
   artFallback.textContent = queue.active ? "RSVP TV" : "RSVP RADIO";
   if (art && art.startsWith("/")) {
-    if (artImg.getAttribute("src") !== art) {
+    if (artImg.getAttribute("src") !== art || (artImg.hidden && Date.now() >= artRetryAt)) {
+      artRetryAt = Date.now() + 12000;
       artImg.hidden = true; artFallback.hidden = false;
       const reveal = () => {
         if (artImg.getAttribute("src") !== art || !artImg.naturalWidth) return;
@@ -77,14 +79,22 @@ function renderNow() {
   }
   $("duration").textContent = duration ? time(duration) : "—";
   $("seek").disabled = busy || !queue.active || !duration || queue.transitioning;
-  $("play").textContent = queue.active && !queue.paused ? "Pause" : "Play";
-  $("play").disabled = busy || queue.transitioning || !queue.clips.length;
+  const playing = queue.active && !queue.paused;
+  $("play").setAttribute("aria-label", playing ? "Pause" : "Play");
+  if (playing) {
+    $("playIcon").setAttribute("hidden","");
+    $("pauseIcon").removeAttribute("hidden");
+  } else {
+    $("playIcon").removeAttribute("hidden");
+    $("pauseIcon").setAttribute("hidden","");
+  }
+  $("play").disabled = busy || queue.transitioning || !queue.active;
   for (const id of ["prev", "next", "stop"]) $(id).disabled = busy || !queue.active || queue.transitioning;
   $("radio").setAttribute("aria-pressed", queue.owner === "radio");
   $("tv").setAttribute("aria-pressed", queue.owner === "tv" && queue.active);
   $("radio").disabled = busy || queue.owner !== "tv" || queue.transitioning;
   $("tv").disabled = busy || !queue.owner || queue.transitioning || queue.active;
-  $("queueTab").textContent = "Up Next · " + Math.max(0,queue.clips.length - (queue.index || 0) - 1);
+  $("queueTab").textContent = queue.active ? "Up Next · " + Math.min(4, Math.max(0,queue.clips.length - (queue.index ?? -1) - 1)) : "Up Next";
 }
 async function command(path, body = {}) {
   if (busy) return;
@@ -128,14 +138,17 @@ async function renderQueue() {
   const generation = ++queueRenderGeneration;
   renderedRevision = queue.revision;
   renderedArtRevision = queue.artRevision;
+  renderedMediaKey = String(state.media?.ratingKey || "");
+  queueArtPending = false; queueArtRetryAt = Date.now() + 12000;
   const index = queue.index ?? -1;
   const clips = queue.clips;
-  const upcoming = clips.slice(index + 1);
+  const upcoming = queue.active ? clips.slice(index + 1) : [];
   $("queueCount").textContent = upcoming.length + " upcoming";
   const list = $("queueList");
   function draw(metadata = []) {
     if (generation !== queueRenderGeneration || tab !== "queue" || renderedRevision !== queue.revision) return;
-    list.replaceChildren(...upcoming.map((clip, offset) => {
+    queueArtPending = false;
+    const rows = upcoming.map((clip, offset) => {
       const i = index + 1 + offset;
       const meta = metadata[offset];
       const matched = meta && String(meta.ratingKey) === String(clip.ratingKey);
@@ -147,19 +160,51 @@ async function renderQueue() {
          control("Remove", () => edit("remove", { index: i }))]);
       item.classList.add("queue-track");
       const artwork = document.createElement("div");
-      artwork.className = "queue-art"; artwork.textContent = "RSVP";
+      artwork.className = "queue-art"; artwork.textContent = "RSVP TV";
       if (matched && meta.artUrl?.startsWith("/")) {
-        const img = document.createElement("img"); img.alt = ""; img.src = meta.artUrl;
-        img.onerror = () => { artwork.textContent = "RSVP"; };
-        artwork.replaceChildren(img);
-      }
+        const img = document.createElement("img"); img.alt = "";
+        img.onload = () => { if (generation === queueRenderGeneration && img.naturalWidth) artwork.replaceChildren(img); };
+        img.onerror = () => { if (generation === queueRenderGeneration) queueArtPending = true; };
+        img.src = meta.artUrl;
+        if (img.complete && img.naturalWidth) artwork.replaceChildren(img);
+      } else if (offset < 4) queueArtPending = true;
       item.prepend(artwork);
+      const actions = item.children[item.children.length-1];
+      actions.hidden = true;
+      const more = control("⋯", () => { actions.hidden = !actions.hidden; more.setAttribute("aria-expanded", !actions.hidden); });
+      more.className = "queue-menu";
+      more.setAttribute("aria-label", "Actions for " + (clip.title || "video"));
+      more.setAttribute("aria-expanded", "false");
+      item.append(more);
       return item;
-    }));
+    });
+    list.replaceChildren(...rows.slice(0,4));
+    $("moreQueueList").replaceChildren(...rows.slice(4));
+    $("moreQueue").hidden = rows.length <= 4;
+    $("moreQueueTitle").textContent = "More upcoming (" + Math.max(0,rows.length-4) + ")";
     if (!upcoming.length) list.textContent = clips.length ? "No upcoming videos." : "Select TV or choose a neighborhood.";
   }
   draw();
-  const previous = clips.slice(0, Math.max(0, index));
+  if (!queue.active && queue.owner === "radio" && state.media?.type === "audio") {
+    $("history").hidden = true; $("moreQueue").hidden = true;
+    $("queueList").textContent = "Loading next songs…";
+    try {
+      const result = await api("/api/up-next");
+      if (generation !== queueRenderGeneration || tab !== "queue") return;
+      const tracks = result.available ? (result.tracks || []).slice(0,4) : [];
+      $("queueCount").textContent = tracks.length + " upcoming";
+      $("queueList").replaceChildren(...tracks.map(clip => {
+        const item = row(clip, clip.artist || "", []);
+        item.classList.add("queue-track");
+        const art = document.createElement("div"); art.className = "queue-art"; art.textContent = "RSVP";
+        if (clip.artUrl?.startsWith("/")) { const img = document.createElement("img"); img.alt = ""; img.onload = () => { if (generation === queueRenderGeneration && img.naturalWidth) art.replaceChildren(img); }; img.onerror = () => { if (generation === queueRenderGeneration) queueArtPending = true; }; img.src = clip.artUrl; if (img.complete && img.naturalWidth) art.replaceChildren(img); } else queueArtPending = true;
+        item.prepend(art); return item;
+      }));
+      if (!tracks.length) $("queueList").textContent = "Radio queue unavailable.";
+    } catch { if (generation === queueRenderGeneration) $("queueList").textContent = "Radio queue unavailable."; }
+    return;
+  }
+  const previous = queue.active ? clips.slice(0, Math.max(0, index)) : [];
   $("history").hidden = !previous.length;
   $("historyTitle").textContent = "Previous videos (" + previous.length + ")";
   $("historyList").replaceChildren(...previous.map((clip, i) => row(clip, "", [control("Play", () => edit("play", { index: i }))])).reverse());
@@ -194,9 +239,12 @@ async function browse() {
   $("library").textContent = "Loading videos…";
   try {
     const matches = [], seen = new Set();
-    for (const playlist of query ? playlists : playlists.filter(p => p.ratingKey === selected)) {
+    const candidates = query ? playlists : playlists.filter(p => p.ratingKey === selected);
+    for (let start = 0; start < candidates.length; start += 4) {
       if (generation !== queryGeneration) return;
-      for (const clip of await items(playlist.ratingKey)) {
+      const group = candidates.slice(start, start + 4);
+      const fetched = await Promise.all(group.map(p => items(p.ratingKey).then(clips => ({playlist:p,clips}))));
+      for (const {playlist,clips} of fetched) for (const clip of clips) {
         if (generation !== queryGeneration) return;
         const searchable = [clip.title, clip.artist, clip.fileName].filter(Boolean).join(" ").toLowerCase();
         if (seen.has(clip.ratingKey) || (query && !query.split(/\s+/).every(word => searchable.includes(word)))) continue;
@@ -240,7 +288,10 @@ $("search").oninput = () => {
 $("art").onerror = () => { $("art").hidden = true; $("artFallback").hidden = false; };
 async function init() {
   await refresh();
-  try { playlists = (await api("/admin/video-playlists")).playlists; renderPlaylists(); }
+  try { playlists = (await api("/admin/video-playlists")).playlists;
+    const aliasNames = new Set(["80s R&B Essentials","90s R&B Essentials","2000s R&B Essentials","New R&B"]);
+    playlists = playlists.filter(p => /^RSVP TV\s*[-–]/i.test(p.title) && !aliasNames.has(shortPlaylist(p.title)));
+    renderPlaylists(); }
   catch (error) { message(error.message); }
   setInterval(refresh, 2000);
 }

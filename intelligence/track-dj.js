@@ -130,7 +130,7 @@ function affinity(a,b) {
 
 function shortlist({ songs, current, history, mode, hour, records, skips, random = Math.random,
   fitFor = affinity, programFit = song => daypartFit(song,mode,hour),
-  historyLimit = 24, artistLimit = 4, avoidCurrentArtist = true, skipThreshold = 2 }) {
+  historyLimit = 24, artistLimit = 4, avoidCurrentArtist = true, skipThreshold = 2, date = new Date() }) {
   const recent = historyLimit ? history.slice(-historyLimit) : [];
   const artists = new Set([...(artistLimit ? recent.slice(-artistLimit) : []), ...(avoidCurrentArtist ? [current] : [])].map(t => t.artist));
   const blocked = new Set([...recent,current].map(t => t.key));
@@ -146,7 +146,9 @@ function shortlist({ songs, current, history, mode, hour, records, skips, random
     if (fit === null) continue;
     const continuity = history.slice(-3).filter(t => common(t.neighborhoods,song.neighborhoods)).length;
     const penalty = 3 * (stats.strikes || 0) + (stats.softStrikes || 0);
-    const familiar = Math.min(2,Math.log1p(stats.plays || 0)) + song.rating / 10;
+    const lastPlayed=(stats.history||[]).filter(h=>["redemption","play","play_exiled"].includes(h.type)).at(-1)?.ts;
+    const age=lastPlayed ? Math.max(0,date.getTime()-lastPlayed)/(24*60*60*1000) : 7;
+    const familiar = Math.min(4,age) - 3*(age<1?1-age:0) + song.rating / 10;
     const pivot = skips >= skipThreshold && history.slice(-2).every(t => !common(t.neighborhoods,song.neighborhoods));
     const bridge = song.family !== current.family && steady >= 3 && programFit(song) > programFit(current);
     const score = fit + programFit(song) + (bridge ? 3 : 0) + familiar - penalty +

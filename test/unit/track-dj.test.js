@@ -198,3 +198,11 @@ test("video artwork matches spelling and featured credits only for a unique reco
   assert.equal(albumInfoFor([original],"Fat Joe","Whats Love (Remix)"),null);
   assert.equal(albumInfoFor([original,{...original,artist:"Fat Joe",album:"Other Edition",albumThumb:"/library/metadata/18/thumb"}],"Fat Joe ft. Ashanti Ja Rule","Whats Love"),null);
 });
+
+test("rotation freshness beats accumulated play count for equally compatible records",()=>{
+  const v=(key,artist)=>({key,artist,title:key,family:"rnb",era:2000,bpm:90,genre:["rnb"],energy:3,groove:["swing"],mood:["upbeat"],neighborhoods:["r&b day party"],rating:0});
+  const date=new Date(2026,11,27,12), a=v("1","A"), b=v("2","B"), c=v("3","C");
+  const opts={songs:[b,c],current:a,history:[],mode:"rnb",hour:12,records:{"2":{plays:100,history:[{type:"redemption",ts:date.getTime()-3600000}]},"3":{plays:0}},skips:0,random:()=>0,date};
+  assert.equal(shortlist(opts)[0].song.key,"3");
+  assert.equal(shortlist({...opts,records:{"3":{strikes:5}}})[0].song.key,"2");
+});
