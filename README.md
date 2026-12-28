@@ -6,9 +6,9 @@
 
 *Curated by a DJ. Powered by technology. Built for the culture.*
 
-RSVP Radio / TV brings more than twenty years of DJ experience into my living room. I program two stations from my personal collection, one for music and one for music videos.
+> “RSVP radio should feel like a cd that you burned on your best friends computer but you can’t get rid of cause every song is your favorite”
 
-A Raspberry Pi coordinates playback, a custom television interface, and Philips Hue lighting. As the day unfolds, the music, artwork, and lighting each follow their own rhythm.
+That's the feeling I'm chasing with **RSVP Radio / TV**, a DJ intelligence system built around my own music and video collection. My test is simple. Can you look up four hours later and realize you haven't reached for the skip button once?
 
 **I curate the taste. RSVP handles the flow.**
 
@@ -25,9 +25,15 @@ A Raspberry Pi coordinates playback, a custom television interface, and Philips 
 
 ## Why I built it
 
-After more than twenty years behind the decks, I still think one of the hardest parts of DJing is knowing when to leave a great moment alone. Sometimes the room needs a change. Sometimes it needs ten more records that feel just like this one.
+This started on a Wednesday afternoon with an idea for better house parties. I'd built an app before that let people tune in to my live club sets. This time I wanted to see how much of what I do behind the decks could carry over when I wasn't there to pick the next record.
 
-I wanted that kind of judgment in my living room. I also missed turning on a music video channel and catching a favorite I hadn't thought about in years. RSVP grew out of those two ideas.
+One of my first questions was what should follow GloRilla. If the room is feeling Memphis, I might reach for Yo Gotti or Moneybagg Yo. An hour later, I might be working my way from party records through a groove that opens the door to R&B. After more than twenty years of DJing, I know how much those records in between matter.
+
+I pictured a friend putting the station on at work and losing track of the afternoon, or a late-night drive from Cincinnati to Louisville with nobody reaching for the phone. The version running in my home brings that idea to life through two stations, a custom TV display, and lighting coordinated by a Raspberry Pi.
+
+## Where I want to take it
+
+Eventually, I'd like each listener to be able to pick up where they left off, even as their taste shifts from a week of R&B to a week of rap. Today, RSVP responds to playback history and skips on my stations. Individual listener profiles and listening away from home are still goals.
 
 ## The RSVP Standard
 
@@ -35,7 +41,7 @@ I wanted that kind of judgment in my living room. I also missed turning on a mus
 
 Black music is the foundation of this collection. I look for the records that people carry with them, from a number-one R&B single to a Southern rap anthem that owned the clubs in one city. A family reunion, a neighborhood, or a Sunday cookout can tell you as much about a song's staying power as a chart position.
 
-I consider each song individually. An established album cut can earn a spot alongside a major single. A remix gets its own place when the arrangement and its impact give it a life of its own.
+I want that moment when a record you forgot you loved comes on and you still know every word. That's why I consider each song individually. An established album cut can earn a spot alongside a major single. A remix gets its own place when the arrangement and its impact give it a life of its own.
 
 ## One collection. Two experiences.
 
